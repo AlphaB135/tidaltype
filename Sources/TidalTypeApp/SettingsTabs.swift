@@ -96,6 +96,9 @@ struct GeneralSettingsTab: View {
                             .foregroundStyle(coordinator.accessibilityGranted ? .green : .orange)
                         Button("Request") {
                             coordinator.requestAccessibilityPrompt()
+                            if !coordinator.accessibilityGranted {
+                                coordinator.permissionChecker.openAccessibilitySettings()
+                            }
                         }
                         Button("Open Settings") {
                             coordinator.permissionChecker.openAccessibilitySettings()
@@ -565,6 +568,10 @@ struct VoiceKeychainSettingsTab: View {
                             Button("Request Access") {
                                 Task {
                                     await coordinator.requestMicrophoneAccess()
+                                    NSApp.windows
+                                        .first { $0.title == "TidalType Settings" }?
+                                        .makeKeyAndOrderFront(nil)
+                                    NSApp.activate(ignoringOtherApps: true)
                                 }
                             }
                         } else if coordinator.microphoneStatus != .authorized {

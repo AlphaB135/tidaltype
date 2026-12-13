@@ -110,9 +110,10 @@ final class SettingsUIState: ObservableObject {
 }
 
 @MainActor
-final class SettingsWindowController: NSWindowController {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let coordinator: AppCoordinator
     private let uiState: SettingsUIState
+    private var permissionPollTask: Task<Void, Never>?
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -123,14 +124,20 @@ final class SettingsWindowController: NSWindowController {
         let window = NSWindow(contentViewController: hostingController)
         window.title = "TidalType Settings"
         window.styleMask = [.titled, .closable, .miniaturizable]
+        window.isReleasedWhenClosed = false
         window.setContentSize(NSSize(width: 680, height: 520))
         window.center()
         super.init(window: window)
+        window.delegate = self
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         nil
+    }
+
+    deinit {
+        permissionPollTask?.cancel()
     }
 
     func showAndActivate() {
@@ -139,6 +146,41 @@ final class SettingsWindowController: NSWindowController {
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        startPermissionPolling()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        _ = notification
+        coordinator.refreshStatus()
+        if coordinator.accessibilityGranted && !coordinator.isEventTapActive {
+            coordinator.restartPipeline()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        _ = notification
+        stopPermissionPolling()
+    }
+
+    private func startPermissionPolling() {
+        stopPermissionPolling()
+        permissionPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.window?.isVisible == true else {
+                    break
+                }
+                self.coordinator.refreshStatus()
+                if self.coordinator.accessibilityGranted && !self.coordinator.isEventTapActive {
+                    self.coordinator.restartPipeline()
+                }
+            }
+        }
+    }
+
+    private func stopPermissionPolling() {
+        permissionPollTask?.cancel()
+        permissionPollTask = nil
     }
 }
 

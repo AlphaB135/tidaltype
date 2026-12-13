@@ -12,7 +12,7 @@ import VoiceKit
 
 @main
 @MainActor
-final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate {
+final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var coordinator: AppCoordinator?
     private var statusItem: NSStatusItem?
     private let statusBarIconLoader = StatusBarIconLoader()
@@ -114,6 +114,7 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
+        menu.delegate = self
 
         let summary = NSMenuItem(title: "TidalType: Starting", action: nil, keyEquivalent: "")
         summary.isEnabled = false
@@ -196,6 +197,16 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate {
 
         item.menu = menu
         self.statusItem = item
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        _ = menu
+        guard let coordinator else { return }
+        coordinator.refreshStatus()
+        if coordinator.accessibilityGranted && !coordinator.isEventTapActive {
+            coordinator.restartPipeline()
+        }
+        refreshMenuState()
     }
 
     private func refreshMenuState() {

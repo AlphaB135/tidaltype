@@ -47,6 +47,8 @@ public final class AppCoordinator: ObservableObject {
     private let activePerAppStoreBox: PerAppRuleStoreBox
     private let autoLearnManager: AutoLearnManager
     private var appActivationObserver: NotificationTokenBox?
+    private var permissionWatchTask: Task<Void, Never>?
+    private let permissionWatchInterval: Duration
     private var isStarted = false
     private var shouldResumeAfterWake = false
 
@@ -101,7 +103,8 @@ public final class AppCoordinator: ObservableObject {
         selfBundleIdentifier: String? = Bundle.main.bundleIdentifier,
         hotkeyRegistryFactory: HotkeyRegistryFactory? = nil,
         perAppRuleStoreFactory: PerAppRuleStoreFactory? = nil,
-        inputSourceControllerFactory: InputSourceControllerFactory? = nil
+        inputSourceControllerFactory: InputSourceControllerFactory? = nil,
+        permissionWatchInterval: Duration = .milliseconds(1500)
     ) throws {
         self.paths = paths
         self.settingsStore = settingsStore
@@ -121,6 +124,7 @@ public final class AppCoordinator: ObservableObject {
         self.hotkeyRegistryFactory = hotkeyRegistryFactory
         self.perAppRuleStoreFactory = perAppRuleStoreFactory
         self.inputSourceControllerFactory = inputSourceControllerFactory
+        self.permissionWatchInterval = permissionWatchInterval
         let inputBox = ActiveInputSourceBox(current: inputSourceController)
         self.activeInputSourceBox = inputBox
 
@@ -233,6 +237,7 @@ public final class AppCoordinator: ObservableObject {
     }
 
     deinit {
+        permissionWatchTask?.cancel()
         appActivationObserver?.invalidate()
         sleepObserver.stopObserving()
     }
@@ -278,11 +283,13 @@ public final class AppCoordinator: ObservableObject {
 
         startPipeline()
         refreshStatus()
+        updatePermissionWatcherState()
     }
 
     public func stop() {
         isStarted = false
         shouldResumeAfterWake = false
+        stopPermissionWatcher()
         sleepObserver.stopObserving()
         appActivationObserver?.invalidate()
         appActivationObserver = nil
@@ -335,6 +342,49 @@ public final class AppCoordinator: ObservableObject {
         if let active = perAppRuleStore.activeBundleIdentifier {
             recordActivatedBundle(active)
         }
+        updatePermissionWatcherState()
+    }
+
+    private func updatePermissionWatcherState() {
+        guard isStarted else {
+            stopPermissionWatcher()
+            return
+        }
+        let needsWatch = !accessibilityGranted || !isEventTapActive
+        if !needsWatch {
+            stopPermissionWatcher()
+            return
+        }
+        guard permissionWatchTask == nil else { return }
+        let interval = permissionWatchInterval
+        permissionWatchTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self, self.isStarted else { break }
+                let nextAccessibility = self.permissionChecker.isAccessibilityTrusted(prompt: false)
+                let nextMicrophone = self.permissionChecker.microphoneAuthorizationStatus()
+                let changed = nextAccessibility != self.accessibilityGranted
+                    || nextMicrophone != self.microphoneStatus
+                if changed {
+                    self.accessibilityGranted = nextAccessibility
+                    self.microphoneStatus = nextMicrophone
+                }
+                if nextAccessibility && !self.isEventTapActive {
+                    self.restartPipeline()
+                }
+                if self.accessibilityGranted && self.isEventTapActive {
+                    break
+                }
+            }
+            if let self {
+                self.permissionWatchTask = nil
+            }
+        }
+    }
+
+    private func stopPermissionWatcher() {
+        permissionWatchTask?.cancel()
+        permissionWatchTask = nil
     }
 
     public func requestAccessibilityPrompt() {

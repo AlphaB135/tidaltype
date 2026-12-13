@@ -10,24 +10,40 @@ final class OnboardingUIState: ObservableObject {
 }
 
 @MainActor
-final class OnboardingWindowController: NSWindowController {
+final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     private let coordinator: AppCoordinator
     private let uiState = OnboardingUIState()
+    private var permissionPollTask: Task<Void, Never>?
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
-        let placeholderView = OnboardingView(coordinator: coordinator, uiState: uiState) {}
+        let placeholderView = OnboardingView(
+            coordinator: coordinator,
+            uiState: uiState,
+            onReassertFocus: {},
+            onFinish: {}
+        )
         let hostingController = NSHostingController(rootView: placeholderView)
         let window = NSWindow(contentViewController: hostingController)
         window.title = "TidalType Setup"
         window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
         window.setContentSize(NSSize(width: 540, height: 500))
         window.center()
         super.init(window: window)
+        window.delegate = self
 
-        hostingController.rootView = OnboardingView(coordinator: coordinator, uiState: uiState) { [weak window] in
-            window?.close()
-        }
+        hostingController.rootView = OnboardingView(
+            coordinator: coordinator,
+            uiState: uiState,
+            onReassertFocus: { [weak self] in
+                self?.reassertWindowFront()
+            },
+            onFinish: { [weak self] in
+                self?.stopPermissionPolling()
+                self?.window?.close()
+            }
+        )
     }
 
     @available(*, unavailable)
@@ -35,18 +51,72 @@ final class OnboardingWindowController: NSWindowController {
         nil
     }
 
+    deinit {
+        permissionPollTask?.cancel()
+    }
+
     func showAndActivate() {
         coordinator.refreshStatus()
         showWindow(nil)
         window?.center()
-        window?.makeKeyAndOrderFront(nil)
+        reassertWindowFront()
+        startPermissionPolling()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        _ = notification
+        coordinator.refreshStatus()
+        if coordinator.accessibilityGranted && !coordinator.isEventTapActive {
+            coordinator.restartPipeline()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        _ = notification
+        stopPermissionPolling()
+    }
+
+    private func reassertWindowFront() {
+        guard let window else { return }
+        if !window.isVisible {
+            showWindow(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func startPermissionPolling() {
+        stopPermissionPolling()
+        permissionPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.window?.isVisible == true else {
+                    break
+                }
+                let wasTrusted = self.coordinator.accessibilityGranted
+                let wasMicAuthorized = self.coordinator.microphoneStatus == .authorized
+                self.coordinator.refreshStatus()
+                if self.coordinator.accessibilityGranted && !self.coordinator.isEventTapActive {
+                    self.coordinator.restartPipeline()
+                }
+                if (!wasTrusted && self.coordinator.accessibilityGranted)
+                    || (!wasMicAuthorized && self.coordinator.microphoneStatus == .authorized) {
+                    self.reassertWindowFront()
+                }
+            }
+        }
+    }
+
+    private func stopPermissionPolling() {
+        permissionPollTask?.cancel()
+        permissionPollTask = nil
     }
 }
 
 struct OnboardingView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var uiState: OnboardingUIState
+    let onReassertFocus: () -> Void
     let onFinish: () -> Void
 
     var body: some View {
@@ -65,15 +135,26 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 14) {
                 PermissionRow(
                     title: "Accessibility",
-                    detail: "Required for monitoring layout mistakes and replacing typed words.",
+                    detail: "Required for monitoring layout mistakes and replacing typed words. Toggle TidalType on in System Settings.",
                     isGranted: coordinator.accessibilityGranted,
                     statusLabel: coordinator.accessibilityGranted ? "Granted" : "Not Granted"
                 ) {
                     Button("Prompt") {
                         coordinator.requestAccessibilityPrompt()
+                        if !coordinator.accessibilityGranted {
+                            coordinator.permissionChecker.openAccessibilitySettings()
+                        }
                     }
-                    Button("Open Settings") {
-                        coordinator.permissionChecker.openAccessibilitySettings()
+                    if coordinator.accessibilityGranted {
+                        Button("Open Settings") {
+                            coordinator.permissionChecker.openAccessibilitySettings()
+                        }
+                    } else {
+                        Button("Open Settings") {
+                            coordinator.requestAccessibilityPrompt()
+                            coordinator.permissionChecker.openAccessibilitySettings()
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                 }
 
@@ -89,6 +170,7 @@ struct OnboardingView: View {
                         Button("Request Access") {
                             Task {
                                 await coordinator.requestMicrophoneAccess()
+                                onReassertFocus()
                             }
                         }
                     }
@@ -141,12 +223,19 @@ struct OnboardingView: View {
                     }
                 }
                 Spacer()
-                Button("Done") {
-                    coordinator.settingsStore.hasCompletedOnboarding = true
-                    coordinator.restartPipeline()
-                    onFinish()
+                if coordinator.accessibilityGranted {
+                    Button("Done") {
+                        coordinator.settingsStore.hasCompletedOnboarding = true
+                        coordinator.restartPipeline()
+                        onFinish()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Close for Now") {
+                        onFinish()
+                    }
                 }
-                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
