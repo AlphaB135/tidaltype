@@ -410,6 +410,54 @@ public final class TrieFilter: @unchecked Sendable {
     }
 
     @discardableResult
+    public func learnWords(_ words: [String]) -> [String] {
+        guard !words.isEmpty else { return [] }
+        let normalizedCandidates = words.map(CompiledLexicon.normalizeWord)
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        var learned: [String] = []
+        learned.reserveCapacity(normalizedCandidates.count)
+        var didUnsuppressBase = false
+        var didInsertUser = false
+        var didUnsuppressComposed = false
+
+        for normalized in normalizedCandidates {
+            guard !normalized.isEmpty else { continue }
+            if baseLexicon.contains(normalized) {
+                if suppressedBaseWords.remove(normalized) != nil {
+                    didUnsuppressBase = true
+                    learned.append(normalized)
+                }
+                continue
+            }
+            let unsuppressedComposed = suppressedComposedWords.remove(normalized) != nil
+            let inserted = userWordsSet.insert(normalized).inserted
+            if inserted {
+                didInsertUser = true
+            }
+            if unsuppressedComposed {
+                didUnsuppressComposed = true
+            }
+            if inserted || unsuppressedComposed {
+                learned.append(normalized)
+            }
+        }
+
+        if didUnsuppressBase {
+            recomputeSuppressedSubtreeNodes()
+        }
+        if didInsertUser {
+            rebuildUserLexiconIfNeeded()
+        }
+        if didUnsuppressBase || didInsertUser || didUnsuppressComposed {
+            replayCurrentHistory()
+        }
+        return learned
+    }
+
+    @discardableResult
     public func unlearnWord(_ word: String) -> Bool {
         let normalized = CompiledLexicon.normalizeWord(word)
         guard !normalized.isEmpty else { return false }
@@ -660,13 +708,35 @@ public final class TrieFilter: @unchecked Sendable {
     }
 
     private func resetInternal() {
-        history.removeAll(keepingCapacity: true)
-        resetDPStatePreservingHistory()
+        history.removeAll(keepingCapacity: history.capacity <= 512)
+        if dpStackCapacity > 512 {
+            dpStackPtr.deallocate()
+            dpStackCapacity = 256
+            let newPtr = UnsafeMutablePointer<DPStackFrame>.allocate(capacity: 256)
+            newPtr.initialize(
+                repeating: DPStackFrame(
+                    nodeIdx: 0,
+                    parentFrameIdx: -1,
+                    cPrev: 0.0,
+                    cCur: 0.0,
+                    childStart: 0,
+                    childEnd: 0,
+                    childCursor: 0,
+                    valid: false
+                ),
+                count: 256
+            )
+            dpStackPtr = newPtr
+        }
+        if composeMemo.count > 512 {
+            composeMemo = ContiguousArray(repeating: 0, count: 64)
+        }
+        resetDPStatePreservingHistory(keepLowerCapacity: lowerScalars.capacity <= 512)
     }
 
-    private func resetDPStatePreservingHistory() {
+    private func resetDPStatePreservingHistory(keepLowerCapacity: Bool = true) {
         let prevLen = lowerScalars.count
-        lowerScalars.removeAll(keepingCapacity: true)
+        lowerScalars.removeAll(keepingCapacity: keepLowerCapacity)
         bufferOffset = 0
         dpSyncedLength = 0
         exactNodeIndex = 0

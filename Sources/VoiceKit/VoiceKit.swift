@@ -27,6 +27,33 @@ public enum KeychainError: Error, Sendable, Equatable {
     case invalidUTF8
 }
 
+internal protocol KeychainBackend: Sendable {
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Any?)
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus
+    func add(_ query: [String: Any]) -> OSStatus
+    func delete(_ query: [String: Any]) -> OSStatus
+}
+
+private struct SystemKeychainBackend: KeychainBackend {
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Any?) {
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item)
+    }
+
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    }
+
+    func add(_ query: [String: Any]) -> OSStatus {
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
 public struct KeychainStore: KeychainStoring {
     public static let defaultService = "tidaltype.gemini-api-key"
     public static let defaultAccount = "mac"
@@ -36,10 +63,22 @@ public struct KeychainStore: KeychainStoring {
 
     public let service: String
     public let account: String
+    private let backend: any KeychainBackend
 
     public init(service: String = Self.defaultService, account: String = Self.defaultAccount) {
         self.service = service
         self.account = account
+        self.backend = SystemKeychainBackend()
+    }
+
+    internal init(
+        service: String = Self.defaultService,
+        account: String = Self.defaultAccount,
+        backend: any KeychainBackend
+    ) {
+        self.service = service
+        self.account = account
+        self.backend = backend
     }
 
     /// Checks Keychain item existence using metadata only (`kSecReturnAttributes`) with
@@ -66,8 +105,7 @@ public struct KeychainStore: KeychainStoring {
             kSecUseAuthenticationContext as String: authContext,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let (status, item) = backend.copyMatching(query)
         switch status {
         case errSecSuccess:
             let attrs = item as? [String: Any]
@@ -93,8 +131,7 @@ public struct KeychainStore: KeychainStoring {
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let (status, item) = backend.copyMatching(query)
         if status == errSecItemNotFound {
             return nil
         }
@@ -121,39 +158,46 @@ public struct KeychainStore: KeychainStoring {
             throw KeychainError.invalidUTF8
         }
 
-        let query: [String: Any] = [
+        let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
+        let authContext = LAContext()
+        authContext.interactionNotAllowed = true
+        var updateQuery = baseQuery
+        updateQuery[kSecUseAuthenticationContext as String] = authContext
+
         let updateAttributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
 
         for attempt in 0..<Self.maxSaveAttempts {
-            var updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+            var updateStatus = backend.update(updateQuery, attributes: updateAttributes)
             if updateStatus == errSecParam {
                 let fallbackAttributes: [String: Any] = [kSecValueData as String: data]
-                updateStatus = SecItemUpdate(query as CFDictionary, fallbackAttributes as CFDictionary)
+                updateStatus = backend.update(updateQuery, attributes: fallbackAttributes)
             }
 
             if updateStatus == errSecSuccess {
                 return
             }
 
-            guard updateStatus == errSecItemNotFound else {
+            if updateStatus == errSecInteractionNotAllowed || updateStatus == errSecAuthFailed {
+                try performDeleteAPIKey()
+            } else if updateStatus != errSecItemNotFound {
                 throw KeychainError.unexpectedStatus(updateStatus)
             }
 
-            var addQuery = query
+            var addQuery = baseQuery
             addQuery[kSecValueData as String] = data
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
-            var addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            var addStatus = backend.add(addQuery)
             if addStatus == errSecParam {
                 addQuery.removeValue(forKey: kSecAttrAccessible as String)
-                addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+                addStatus = backend.add(addQuery)
             }
 
             if addStatus == errSecSuccess {
@@ -178,7 +222,7 @@ public struct KeychainStore: KeychainStoring {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = backend.delete(query)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unexpectedStatus(status)
         }

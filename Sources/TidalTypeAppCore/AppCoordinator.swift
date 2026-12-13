@@ -48,9 +48,19 @@ public final class AppCoordinator: ObservableObject {
     private let autoLearnManager: AutoLearnManager
     private var appActivationObserver: NotificationTokenBox?
     private var permissionWatchTask: Task<Void, Never>?
+    private var permissionWatchGeneration: UInt64 = 0
     private let permissionWatchInterval: Duration
     private var isStarted = false
+    private var isSystemSleeping = false
     private var shouldResumeAfterWake = false
+
+    internal var isPermissionWatcherActiveForTesting: Bool {
+        permissionWatchTask != nil
+    }
+
+    internal var permissionWatchGenerationForTesting: UInt64 {
+        permissionWatchGeneration
+    }
 
     @Published public private(set) var correctionMode: CorrectionMode
     @Published public private(set) var effectiveMode: CorrectionMode
@@ -70,10 +80,12 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var engineConfig: EngineConfig
     @Published public private(set) var allowTypoCorrection: Bool
     @Published public private(set) var autoLearnEnabled: Bool
+    @Published public private(set) var correctionNotificationsEnabled: Bool
     @Published public private(set) var hotkeyBindings: [HotkeyAction: HotkeyBinding]
     @Published public private(set) var perAppRules: [PerAppRule]
     @Published public private(set) var englishUserWords: [String]
     @Published public private(set) var thaiUserWords: [String]
+    public private(set) var customVocabularyCount: Int = 0
     @Published public private(set) var hasStoredAPIKey: Bool = false
     @Published public private(set) var voiceState: VoiceSessionState = .idle
 
@@ -136,6 +148,7 @@ public final class AppCoordinator: ObservableObject {
         self.engineConfig = initialConfig
         self.allowTypoCorrection = settingsStore.allowTypoCorrection
         self.autoLearnEnabled = initialAutoLearn
+        self.correctionNotificationsEnabled = settingsStore.correctionNotificationsEnabled
         self.autoLearnManager = AutoLearnManager(isEnabled: initialAutoLearn)
         self.correctionMode = initialMode
         self.effectiveMode = initialMode
@@ -168,8 +181,15 @@ public final class AppCoordinator: ObservableObject {
             self.englishUserDictionary = try UserDictionary(fileURL: paths.englishUserDictURL)
         }
 
-        self.thaiUserWords = self.thaiUserDictionary.allWords()
-        self.englishUserWords = self.englishUserDictionary.allWords()
+        let initialThaiWords = self.thaiUserDictionary.allWords()
+        let initialEnglishWords = self.englishUserDictionary.allWords()
+        self.thaiUserWords = initialThaiWords
+        self.englishUserWords = initialEnglishWords
+        self.customVocabularyCount = Self.computeCustomVocabularyCount(
+            thaiWords: initialThaiWords,
+            englishWords: initialEnglishWords,
+            limit: 1000
+        )
 
         let resolvedThaiWords = try thaiWords ?? WordlistLoader.loadDefaultThaiWords()
         let resolvedEnglishWords = try englishWords ?? WordlistLoader.loadDefaultEnglishWords()
@@ -245,6 +265,7 @@ public final class AppCoordinator: ObservableObject {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        isSystemSleeping = false
 
         notificationController.configure { [weak self] in
             Task { @MainActor in
@@ -288,6 +309,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func stop() {
         isStarted = false
+        isSystemSleeping = false
         shouldResumeAfterWake = false
         stopPermissionWatcher()
         sleepObserver.stopObserving()
@@ -295,7 +317,7 @@ public final class AppCoordinator: ObservableObject {
         appActivationObserver = nil
         pipelineController.stop()
         voiceCoordinator.cancelPushToTalk()
-        voiceState = voiceCoordinator.state
+        syncVoiceStateFromCoordinator(syncErrorStatus: false)
         syncPipelineFlags()
     }
 
@@ -306,13 +328,15 @@ public final class AppCoordinator: ObservableObject {
             statusMessage = SecretScrubber.scrub(error.localizedDescription)
         }
         syncPipelineFlags()
+        updatePermissionWatcherState()
     }
 
     public func stopPipeline() {
         shouldResumeAfterWake = false
+        stopPermissionWatcher()
         pipelineController.stop()
         voiceCoordinator.cancelPushToTalk()
-        voiceState = voiceCoordinator.state
+        syncVoiceStateFromCoordinator(syncErrorStatus: false)
         syncPipelineFlags()
     }
 
@@ -320,24 +344,70 @@ public final class AppCoordinator: ObservableObject {
         if !isStarted {
             pipelineController.stop()
             voiceCoordinator.cancelPushToTalk()
-            voiceState = voiceCoordinator.state
+            syncVoiceStateFromCoordinator(syncErrorStatus: false)
             start()
             return
         }
         pipelineController.stop()
         voiceCoordinator.cancelPushToTalk()
-        voiceState = voiceCoordinator.state
+        syncVoiceStateFromCoordinator(syncErrorStatus: false)
         startPipeline()
         refreshStatus()
     }
 
+    @discardableResult
+    public func recoverEventTapIfNeeded() -> Bool {
+        guard accessibilityGranted else { return false }
+        if pipelineController.isEventTapActive {
+            syncPipelineFlags()
+            return true
+        }
+        if pipelineController.isRunning {
+            do {
+                try pipelineController.start(requireEventTap: true)
+            } catch {
+                // Keep running pipeline and any active voice session intact on transient tap failure.
+            }
+        } else if isStarted && !isSystemSleeping {
+            startPipeline()
+        }
+        syncPipelineFlags()
+        return isEventTapActive
+    }
+
+    public func clearVoiceErrorIfNeeded() {
+        if case .error = voiceCoordinator.state {
+            voiceCoordinator.cancelPushToTalk()
+        }
+        syncVoiceStateFromCoordinator(syncErrorStatus: false)
+    }
+
     public func refreshStatus() {
-        accessibilityGranted = permissionChecker.isAccessibilityTrusted(prompt: false)
-        microphoneStatus = permissionChecker.microphoneAuthorizationStatus()
-        installedLanguages = inputSourceController.installedRequiredLanguages()
-        launchAtLoginStatus = launchAtLoginController.status
-        currentLanguage = inputSourceController.cachedOrCurrentLanguage() ?? .english
-        hasStoredAPIKey = keychainStore.hasAPIKey()
+        let nextAccessibility = permissionChecker.isAccessibilityTrusted(prompt: false)
+        if accessibilityGranted != nextAccessibility {
+            accessibilityGranted = nextAccessibility
+        }
+        applyMicrophoneStatus(permissionChecker.microphoneAuthorizationStatus())
+        let nextInstalled = inputSourceController.installedRequiredLanguages()
+        if installedLanguages.thai != nextInstalled.thai || installedLanguages.english != nextInstalled.english {
+            installedLanguages = nextInstalled
+        }
+        let nextLaunchStatus = launchAtLoginController.status
+        if launchAtLoginStatus != nextLaunchStatus {
+            launchAtLoginStatus = nextLaunchStatus
+        }
+        let nextLanguage = inputSourceController.cachedOrCurrentLanguage() ?? .english
+        if currentLanguage != nextLanguage {
+            currentLanguage = nextLanguage
+        }
+        let nextHasAPIKey = keychainStore.hasAPIKey()
+        if hasStoredAPIKey != nextHasAPIKey {
+            hasStoredAPIKey = nextHasAPIKey
+        }
+        let nextNotifications = settingsStore.correctionNotificationsEnabled
+        if correctionNotificationsEnabled != nextNotifications {
+            correctionNotificationsEnabled = nextNotifications
+        }
         syncPipelineFlags()
         if let active = perAppRuleStore.activeBundleIdentifier {
             recordActivatedBundle(active)
@@ -345,8 +415,18 @@ public final class AppCoordinator: ObservableObject {
         updatePermissionWatcherState()
     }
 
+    private func applyMicrophoneStatus(_ next: AVAuthorizationStatus) {
+        let previous = microphoneStatus
+        if previous != next {
+            microphoneStatus = next
+        }
+        if previous != .authorized && next == .authorized {
+            clearVoiceErrorIfNeeded()
+        }
+    }
+
     private func updatePermissionWatcherState() {
-        guard isStarted else {
+        guard isStarted, !isSystemSleeping, isPipelineRunning else {
             stopPermissionWatcher()
             return
         }
@@ -356,33 +436,59 @@ public final class AppCoordinator: ObservableObject {
             return
         }
         guard permissionWatchTask == nil else { return }
-        let interval = permissionWatchInterval
+        permissionWatchGeneration &+= 1
+        let generation = permissionWatchGeneration
+        let baseInterval = permissionWatchInterval
+        let maxBackoff = baseInterval * 16
         permissionWatchTask = Task { @MainActor [weak self] in
+            var currentInterval = baseInterval
+            var consecutiveTapFailures = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: interval)
-                guard !Task.isCancelled, let self, self.isStarted else { break }
+                try? await Task.sleep(for: currentInterval)
+                guard !Task.isCancelled,
+                      let self,
+                      self.isStarted,
+                      !self.isSystemSleeping,
+                      self.isPipelineRunning,
+                      self.permissionWatchGeneration == generation else {
+                    break
+                }
                 let nextAccessibility = self.permissionChecker.isAccessibilityTrusted(prompt: false)
                 let nextMicrophone = self.permissionChecker.microphoneAuthorizationStatus()
-                let changed = nextAccessibility != self.accessibilityGranted
-                    || nextMicrophone != self.microphoneStatus
-                if changed {
+                let becameTrusted = !self.accessibilityGranted && nextAccessibility
+                if nextAccessibility != self.accessibilityGranted {
                     self.accessibilityGranted = nextAccessibility
-                    self.microphoneStatus = nextMicrophone
                 }
+                self.applyMicrophoneStatus(nextMicrophone)
                 if nextAccessibility && !self.isEventTapActive {
-                    self.restartPipeline()
+                    if becameTrusted {
+                        consecutiveTapFailures = 0
+                    }
+                    let recovered = self.recoverEventTapIfNeeded()
+                    if recovered {
+                        consecutiveTapFailures = 0
+                        currentInterval = baseInterval
+                    } else {
+                        consecutiveTapFailures = min(consecutiveTapFailures + 1, 4)
+                        let multiplier = 1 << consecutiveTapFailures
+                        currentInterval = min(baseInterval * multiplier, maxBackoff)
+                    }
+                } else {
+                    consecutiveTapFailures = 0
+                    currentInterval = baseInterval
                 }
                 if self.accessibilityGranted && self.isEventTapActive {
                     break
                 }
             }
-            if let self {
+            if let self, self.permissionWatchGeneration == generation {
                 self.permissionWatchTask = nil
             }
         }
     }
 
     private func stopPermissionWatcher() {
+        permissionWatchGeneration &+= 1
         permissionWatchTask?.cancel()
         permissionWatchTask = nil
     }
@@ -391,13 +497,16 @@ public final class AppCoordinator: ObservableObject {
         _ = permissionChecker.isAccessibilityTrusted(prompt: true)
         refreshStatus()
         if accessibilityGranted && !isEventTapActive {
-            restartPipeline()
+            _ = recoverEventTapIfNeeded()
         }
     }
 
     public func requestMicrophoneAccess() async {
-        _ = await permissionChecker.requestMicrophoneAccess()
+        let granted = await permissionChecker.requestMicrophoneAccess()
         refreshStatus()
+        if granted || microphoneStatus == .authorized {
+            clearVoiceErrorIfNeeded()
+        }
     }
 
     public func setCorrectionMode(_ mode: CorrectionMode) {
@@ -432,9 +541,11 @@ public final class AppCoordinator: ObservableObject {
             let record = try pipelineController.undoLastCorrection()
             if record != nil {
                 lastCorrectionSummary = nil
-                englishUserWords = englishUserDictionary.allWords()
-                thaiUserWords = thaiUserDictionary.allWords()
-                currentLanguage = inputSourceController.cachedOrCurrentLanguage() ?? currentLanguage
+                syncUserDictionaryWords()
+                let nextLang = inputSourceController.cachedOrCurrentLanguage() ?? currentLanguage
+                if currentLanguage != nextLang {
+                    currentLanguage = nextLang
+                }
             }
             return record
         } catch {
@@ -450,11 +561,17 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             statusMessage = SecretScrubber.scrub(error.localizedDescription)
         }
-        launchAtLoginStatus = launchAtLoginController.status
+        let nextStatus = launchAtLoginController.status
+        if launchAtLoginStatus != nextStatus {
+            launchAtLoginStatus = nextStatus
+        }
     }
 
     public func setCorrectionNotificationsEnabled(_ enabled: Bool) {
         settingsStore.correctionNotificationsEnabled = enabled
+        if correctionNotificationsEnabled != enabled {
+            correctionNotificationsEnabled = enabled
+        }
         if enabled {
             notificationController.requestAuthorizationIfNeeded()
         }
@@ -475,7 +592,7 @@ public final class AppCoordinator: ObservableObject {
         let wasRunning = pipelineController.isRunning
         pipelineController.stop()
         voiceCoordinator.cancelPushToTalk()
-        voiceState = voiceCoordinator.state
+        syncVoiceStateFromCoordinator(syncErrorStatus: false)
 
         let freshRuleStore = rebuildPerAppRuleStore()
         let freshHotkeyRegistry = rebuildHotkeyRegistry()
@@ -595,13 +712,13 @@ public final class AppCoordinator: ObservableObject {
                 added = try englishUserDictionary.learnWord(word)
                 if added {
                     _ = pipelineController.wordBuffer.englishFilter.learnWord(word)
-                    englishUserWords = englishUserDictionary.allWords()
+                    syncUserDictionaryWords()
                 }
             case .thai:
                 added = try thaiUserDictionary.learnWord(word)
                 if added {
                     _ = pipelineController.wordBuffer.thaiFilter.learnWord(word)
-                    thaiUserWords = thaiUserDictionary.allWords()
+                    syncUserDictionaryWords()
                 }
             }
             statusMessage = nil
@@ -621,13 +738,13 @@ public final class AppCoordinator: ObservableObject {
                 removed = try englishUserDictionary.unlearnWord(word)
                 if removed {
                     _ = pipelineController.wordBuffer.englishFilter.unlearnWord(word)
-                    englishUserWords = englishUserDictionary.allWords()
+                    syncUserDictionaryWords()
                 }
             case .thai:
                 removed = try thaiUserDictionary.unlearnWord(word)
                 if removed {
                     _ = pipelineController.wordBuffer.thaiFilter.unlearnWord(word)
-                    thaiUserWords = thaiUserDictionary.allWords()
+                    syncUserDictionaryWords()
                 }
             }
             autoLearnManager.handleUndo(word: word, language: language)
@@ -643,6 +760,9 @@ public final class AppCoordinator: ObservableObject {
     public func importUserDictionaries(from urls: [URL]) -> UserDictImportReport? {
         guard !urls.isEmpty else { return nil }
         let buffer = pipelineController.wordBuffer
+        defer {
+            syncUserDictionaryWords()
+        }
         do {
             let report = try userDictImporter.importUserDictionaries(
                 from: urls,
@@ -651,8 +771,39 @@ public final class AppCoordinator: ObservableObject {
                 englishFilter: buffer.englishFilter,
                 thaiFilter: buffer.thaiFilter
             )
-            englishUserWords = englishUserDictionary.allWords()
-            thaiUserWords = thaiUserDictionary.allWords()
+            statusMessage = report.summaryText
+            return report
+        } catch {
+            statusMessage = SecretScrubber.scrub(error.localizedDescription)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func importUserDictionariesAsync(from urls: [URL]) async -> UserDictImportReport? {
+        guard !urls.isEmpty else { return nil }
+        let importer = userDictImporter
+        let englishDict = englishUserDictionary
+        let thaiDict = thaiUserDictionary
+        let initialBuffer = pipelineController.wordBuffer
+        defer {
+            let currentBuffer = pipelineController.wordBuffer
+            if currentBuffer !== initialBuffer {
+                _ = currentBuffer.englishFilter.learnWords(englishDict.allWords())
+                _ = currentBuffer.thaiFilter.learnWords(thaiDict.allWords())
+            }
+            syncUserDictionaryWords()
+        }
+        do {
+            let report = try await Task.detached(priority: .userInitiated) {
+                try importer.importUserDictionaries(
+                    from: urls,
+                    englishDictionary: englishDict,
+                    thaiDictionary: thaiDict,
+                    englishFilter: initialBuffer.englishFilter,
+                    thaiFilter: initialBuffer.thaiFilter
+                )
+            }.value
             statusMessage = report.summaryText
             return report
         } catch {
@@ -665,7 +816,11 @@ public final class AppCoordinator: ObservableObject {
     public func saveAPIKey(_ rawKey: String) -> Bool {
         do {
             try keychainStore.saveAPIKey(rawKey)
-            hasStoredAPIKey = keychainStore.hasAPIKey()
+            let nextHasKey = keychainStore.hasAPIKey()
+            if hasStoredAPIKey != nextHasKey {
+                hasStoredAPIKey = nextHasKey
+            }
+            clearVoiceErrorIfNeeded()
             statusMessage = hasStoredAPIKey ? "Gemini API key saved to Keychain." : "Keychain entry cleared."
             return true
         } catch {
@@ -678,7 +833,10 @@ public final class AppCoordinator: ObservableObject {
     public func deleteAPIKey() -> Bool {
         do {
             try keychainStore.deleteAPIKey()
-            hasStoredAPIKey = false
+            if hasStoredAPIKey {
+                hasStoredAPIKey = false
+            }
+            clearVoiceErrorIfNeeded()
             statusMessage = "Gemini API key removed from Keychain."
             return true
         } catch {
@@ -705,33 +863,42 @@ public final class AppCoordinator: ObservableObject {
     // MARK: - Test & Sleep/Wake Hooks
 
     public func handleWillSleep() {
+        isSystemSleeping = true
+        stopPermissionWatcher()
         let running = pipelineController.isRunning
         shouldResumeAfterWake = shouldResumeAfterWake || running
         if running {
             pipelineController.stop()
         }
         voiceCoordinator.cancelPushToTalk()
-        voiceState = voiceCoordinator.state
+        syncVoiceStateFromCoordinator(syncErrorStatus: false)
         syncPipelineFlags()
     }
 
     public func handleDidWake() {
+        isSystemSleeping = false
         lastWakeRecoveryDate = Date()
         if shouldResumeAfterWake {
             shouldResumeAfterWake = false
             startPipeline()
-        } else {
-            syncPipelineFlags()
         }
+        refreshStatus()
     }
 
     public func recordActivatedBundle(_ bundleID: String?) {
-        activeBundleIdentifier = bundleID
+        if activeBundleIdentifier != bundleID {
+            activeBundleIdentifier = bundleID
+        }
         if let bundleID, !bundleID.isEmpty, bundleID != selfBundleIdentifier {
-            lastExternalBundleIdentifier = bundleID
+            if lastExternalBundleIdentifier != bundleID {
+                lastExternalBundleIdentifier = bundleID
+            }
         }
         hotkeyRegistry.reconcileActivePushToTalkState()
-        effectiveMode = pipelineController.effectiveCorrectionMode
+        let nextEffective = pipelineController.effectiveCorrectionMode
+        if effectiveMode != nextEffective {
+            effectiveMode = nextEffective
+        }
     }
 
     // MARK: - Private Helpers
@@ -913,15 +1080,25 @@ public final class AppCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self, let controller, self.pipelineController === controller else { return }
                 self.settingsStore.globalCorrectionMode = mode
-                self.correctionMode = mode
-                self.effectiveMode = controller.effectiveCorrectionMode
+                if self.correctionMode != mode {
+                    self.correctionMode = mode
+                }
+                let nextEffective = controller.effectiveCorrectionMode
+                if self.effectiveMode != nextEffective {
+                    self.effectiveMode = nextEffective
+                }
             }
         }
         controller.onCorrectionApplied = { [weak self, weak controller] record in
             Task { @MainActor in
                 guard let self, let controller, self.pipelineController === controller else { return }
-                self.lastCorrectionSummary = "\(record.originalRawText) -> \(record.replacementText)"
-                self.currentLanguage = record.targetLanguage
+                let summary = "\(record.originalRawText) -> \(record.replacementText)"
+                if self.lastCorrectionSummary != summary {
+                    self.lastCorrectionSummary = summary
+                }
+                if self.currentLanguage != record.targetLanguage {
+                    self.currentLanguage = record.targetLanguage
+                }
                 if self.settingsStore.correctionNotificationsEnabled {
                     self.notificationController.postCorrectionNotification(
                         original: record.originalRawText,
@@ -931,25 +1108,41 @@ public final class AppCoordinator: ObservableObject {
                 }
             }
         }
+        controller.onExternalLanguageChange = { [weak self, weak controller] language in
+            Task { @MainActor in
+                guard let self, let controller, self.pipelineController === controller else { return }
+                if self.currentLanguage != language {
+                    self.currentLanguage = language
+                }
+            }
+        }
         controller.onEventTapAvailabilityChanged = { [weak self, weak controller] active in
             Task { @MainActor in
                 guard let self, let controller, self.pipelineController === controller else { return }
-                self.isEventTapActive = active
-                self.isPipelineRunning = controller.isRunning
+                if self.isEventTapActive != active {
+                    self.isEventTapActive = active
+                }
+                let nextRunning = controller.isRunning
+                if self.isPipelineRunning != nextRunning {
+                    self.isPipelineRunning = nextRunning
+                }
+                self.updatePermissionWatcherState()
             }
         }
         controller.onTapDisabledRecovered = { [weak self, weak controller] in
             Task { @MainActor in
                 guard let self, let controller, self.pipelineController === controller else { return }
                 self.lastTapRecoveryDate = Date()
-                self.isEventTapActive = controller.isEventTapActive
+                let nextTapActive = controller.isEventTapActive
+                if self.isEventTapActive != nextTapActive {
+                    self.isEventTapActive = nextTapActive
+                }
             }
         }
         controller.onUserDictionariesChanged = { [weak self, weak controller] in
             Task { @MainActor in
                 guard let self, let controller, self.pipelineController === controller else { return }
-                self.englishUserWords = self.englishUserDictionary.allWords()
-                self.thaiUserWords = self.thaiUserDictionary.allWords()
+                self.syncUserDictionaryWords()
             }
         }
         controller.onPushToTalkDown = { [weak self, weak controller] in
@@ -959,49 +1152,110 @@ public final class AppCoordinator: ObservableObject {
                     if self.voiceCoordinator.state != .idle {
                         self.voiceCoordinator.cancelPushToTalk()
                     }
-                    self.voiceState = .idle
+                    self.syncVoiceStateFromCoordinator(syncErrorStatus: false)
                     return
                 }
                 self.voiceCoordinator.beginPushToTalk(
                     customVocabulary: self.combinedCustomVocabulary(limit: 1000),
                     pasteboardFallback: self.perAppRuleStore.isPasteboardOnReleaseEnabledForActiveApp()
                 )
-                self.voiceState = self.voiceCoordinator.state
+                self.syncVoiceStateFromCoordinator(syncErrorStatus: true)
             }
         }
         controller.onPushToTalkUp = { [weak self, weak controller] in
             Task { @MainActor in
                 guard let self, let controller, self.pipelineController === controller else { return }
                 self.voiceCoordinator.endPushToTalk()
-                self.voiceState = self.voiceCoordinator.state
+                self.syncVoiceStateFromCoordinator(syncErrorStatus: false)
             }
         }
         controller.onPushToTalkCancel = { [weak self, weak controller] in
             Task { @MainActor in
                 guard let self, let controller, self.pipelineController === controller else { return }
                 self.voiceCoordinator.cancelPushToTalk()
-                self.voiceState = self.voiceCoordinator.state
+                self.syncVoiceStateFromCoordinator(syncErrorStatus: false)
             }
         }
     }
 
     private func wireVoiceStateCallback() {
-        voiceCoordinator.onStateChanged = { [weak self] newState in
+        voiceCoordinator.onStateChanged = { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.voiceState = newState
-                if case let .error(message) = newState {
-                    self.statusMessage = message
-                }
+                self.syncVoiceStateFromCoordinator(syncErrorStatus: true)
             }
         }
     }
 
+    private func syncVoiceStateFromCoordinator(syncErrorStatus: Bool) {
+        let current = voiceCoordinator.state
+        let changed = (voiceState != current)
+        if changed {
+            voiceState = current
+        }
+        if (changed || syncErrorStatus), case let .error(message) = current {
+            if statusMessage != message {
+                statusMessage = message
+            }
+        }
+    }
+
+    private func syncUserDictionaryWords() {
+        let nextEnglish = englishUserDictionary.allWords()
+        let nextThai = thaiUserDictionary.allWords()
+        customVocabularyCount = Self.computeCustomVocabularyCount(
+            thaiWords: nextThai,
+            englishWords: nextEnglish,
+            limit: 1000
+        )
+        if englishUserWords != nextEnglish {
+            englishUserWords = nextEnglish
+        }
+        if thaiUserWords != nextThai {
+            thaiUserWords = nextThai
+        }
+    }
+
+    private static func computeCustomVocabularyCount(
+        thaiWords: [String],
+        englishWords: [String],
+        limit: Int
+    ) -> Int {
+        guard limit > 0 else { return 0 }
+        var seen: Set<String> = []
+        seen.reserveCapacity(min(limit, thaiWords.count + englishWords.count))
+        for word in thaiWords {
+            seen.insert(word)
+            if seen.count >= limit {
+                return limit
+            }
+        }
+        for word in englishWords {
+            seen.insert(word)
+            if seen.count >= limit {
+                return limit
+            }
+        }
+        return seen.count
+    }
+
     private func syncPipelineFlags() {
-        isPipelineRunning = pipelineController.isRunning
-        isEventTapActive = pipelineController.isEventTapActive
-        correctionMode = pipelineController.globalCorrectionMode
-        effectiveMode = pipelineController.effectiveCorrectionMode
+        let nextRunning = pipelineController.isRunning
+        if isPipelineRunning != nextRunning {
+            isPipelineRunning = nextRunning
+        }
+        let nextTapActive = pipelineController.isEventTapActive
+        if isEventTapActive != nextTapActive {
+            isEventTapActive = nextTapActive
+        }
+        let nextMode = pipelineController.globalCorrectionMode
+        if correctionMode != nextMode {
+            correctionMode = nextMode
+        }
+        let nextEffective = pipelineController.effectiveCorrectionMode
+        if effectiveMode != nextEffective {
+            effectiveMode = nextEffective
+        }
     }
 }
 

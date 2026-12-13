@@ -1401,6 +1401,74 @@ struct LangEngineTests {
         #expect(manager.confirmationCount(for: "wordaaa", language: .english) == 1)
         #expect(!enFilter.containsExactSingleWord("wordaaa"))
     }
+
+    @Test("UserDictionary.learnWords and TrieFilter.learnWords batch-add with single write, deduplication, and atomic rollback")
+    func batchLearnWordsAndRollback() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tidaltype-batch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let fileURL = tmpDir.appendingPathComponent("user_en.txt")
+        let dict = try UserDictionary(fileURL: fileURL)
+
+        // Empty / whitespace-only batch must not create file on disk
+        let emptyAdded = try dict.learnWords(["", "   ", "\n"])
+        #expect(emptyAdded.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Batch normalizes, deduplicates within batch, preserves order, and writes once
+        let added1 = try dict.learnWords([" Alpha ", "beta", "ALPHA", "", "gamma", "Beta"])
+        #expect(added1 == ["alpha", "beta", "gamma"])
+        #expect(dict.allWords() == ["alpha", "beta", "gamma"])
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        let firstAttrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let firstInode = (firstAttrs[.systemFileNumber] as? NSNumber)?.uint64Value
+
+        // All-duplicate batch must be a no-op with zero disk rewrite (inode unchanged)
+        let dupAdded = try dict.learnWords(["alpha", "BETA", "gamma"])
+        #expect(dupAdded.isEmpty)
+        let secondAttrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let secondInode = (secondAttrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        #expect(firstInode == secondInode)
+
+        // Mixed existing + new batch persists only new words in order and reloads identically
+        let added2 = try dict.learnWords(["beta", "delta", "DELTA", "epsilon"])
+        #expect(added2 == ["delta", "epsilon"])
+        let reloaded = try UserDictionary(fileURL: fileURL)
+        #expect(reloaded.allWords() == ["alpha", "beta", "gamma", "delta", "epsilon"])
+
+        // Rollback on disk persistence failure leaves in-memory state untouched
+        let failingURL = tmpDir.appendingPathComponent("occupied-as-dir", isDirectory: true)
+        let failingDict = try UserDictionary(fileURL: failingURL)
+        try FileManager.default.createDirectory(at: failingURL, withIntermediateDirectories: true)
+        var didThrow = false
+        do {
+            _ = try failingDict.learnWords(["zeta", "eta"])
+        } catch {
+            didThrow = true
+        }
+        #expect(didThrow)
+        #expect(failingDict.allWords().isEmpty)
+        #expect(!failingDict.contains("zeta"))
+
+        // TrieFilter.learnWords matches learnWord semantics in one rebuild (new user words + unsuppressed base + composed)
+        let filter = TrieFilter(words: ["baseword", "กข", "คง"])
+        #expect(filter.unlearnWord("baseword"))
+        #expect(filter.unlearnWord("กขคง"))
+        #expect(!filter.containsExactSingleWord("baseword"))
+
+        let learned = filter.learnWords([" BaseWord ", "customone", "CUSTOMONE", "", "customtwo", "กขคง"])
+        #expect(learned == ["baseword", "customone", "customtwo", "กขคง"])
+        #expect(filter.containsExactSingleWord("baseword"))
+        #expect(filter.containsExactSingleWord("customone"))
+        #expect(filter.containsExactSingleWord("customtwo"))
+        for s in "กขคง".unicodeScalars {
+            filter.appendScalar(s, allowError: false, composible: true)
+        }
+        #expect(filter.isExactMatch)
+    }
 }
 
 private func zip3<A: Sequence, B: Sequence, C: Sequence>(

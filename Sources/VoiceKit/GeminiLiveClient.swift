@@ -13,6 +13,7 @@ public enum GeminiLiveEvent: Equatable, Sendable {
     case finalTranscript(text: String, languageCode: String?)
     case generationComplete
     case turnComplete
+    case goAway(timeLeft: String?)
 }
 
 public enum GeminiLiveError: Error, Equatable, Sendable {
@@ -25,17 +26,37 @@ public enum GeminiLiveError: Error, Equatable, Sendable {
 }
 
 public final class URLSessionGeminiLiveTransport: GeminiLiveTransport, @unchecked Sendable {
+    /// Generous idle read timeout (5 minutes). Handshake timeout (`setupTimeout`) and post-release
+    /// drain timeout (`flushTimeout`) are enforced explicitly by `GeminiLiveClient` and
+    /// `VoiceTypingCoordinator`, so `URLSession` timeouts must not prematurely kill long holds.
+    public static let defaultRequestTimeout: TimeInterval = 300
+
+    /// Generous total WebSocket lifetime (60 minutes) so long push-to-talk dictations are never
+    /// forcibly killed by `URLSessionConfiguration.timeoutIntervalForResource` at the 60s mark.
+    public static let defaultResourceTimeout: TimeInterval = 3_600
+
+    /// Periodic WebSocket ping interval (seconds) to keep NAT/TLS connections alive during pauses
+    /// and detect half-open dead sockets promptly.
+    public static let defaultPingInterval: TimeInterval = 15
+
+    /// Bounded timeout (seconds) to wait for a WebSocket pong before treating the socket as dead
+    /// and cancelling it so mid-hold reconnect can take over immediately.
+    public static let defaultPingTimeout: TimeInterval = 10
+
     private let lock = NSLock()
     private let session: URLSession
     private let task: URLSessionWebSocketTask
     private let apiKey: String
     private var closed = false
+    private var pingTask: Task<Void, Never>?
 
     public init(
         endpointURL: URL,
         apiKey: String,
-        requestTimeout: TimeInterval = 20,
-        resourceTimeout: TimeInterval = 60
+        requestTimeout: TimeInterval = URLSessionGeminiLiveTransport.defaultRequestTimeout,
+        resourceTimeout: TimeInterval = URLSessionGeminiLiveTransport.defaultResourceTimeout,
+        pingInterval: TimeInterval = URLSessionGeminiLiveTransport.defaultPingInterval,
+        pingTimeout: TimeInterval = URLSessionGeminiLiveTransport.defaultPingTimeout
     ) {
         self.apiKey = apiKey
         let config = URLSessionConfiguration.ephemeral
@@ -48,21 +69,60 @@ public final class URLSessionGeminiLiveTransport: GeminiLiveTransport, @unchecke
         self.session = session
         self.task = wsTask
         wsTask.resume()
+
+        if pingInterval > 0 {
+            let intervalNanos = UInt64(max(0.05, pingInterval) * 1_000_000_000)
+            let effectivePingTimeout = max(0.05, pingTimeout)
+            let keepalive = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: intervalNanos)
+                    guard !Task.isCancelled, let self, !self.isClosed() else { return }
+                    let alive = await self.sendKeepalivePing(timeout: effectivePingTimeout)
+                    if !alive {
+                        if !Task.isCancelled && !self.isClosed() {
+                            self.task.cancel(with: .abnormalClosure, reason: nil)
+                        }
+                        return
+                    }
+                }
+            }
+            lock.withLock {
+                pingTask = keepalive
+            }
+        }
+    }
+
+    deinit {
+        pingTask?.cancel()
     }
 
     public func sendText(_ text: String) async throws {
-        do {
-            try await task.send(.string(text))
-        } catch {
-            let scrubbed = SecretScrubber.scrub(String(describing: error), apiKey: apiKey)
-            throw GeminiLiveError.connectionFailed(scrubbed)
+        try Task.checkCancellation()
+        let currentTask = task
+        return try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                try await currentTask.send(.string(text))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                let scrubbed = SecretScrubber.scrub(String(describing: error), apiKey: apiKey)
+                throw GeminiLiveError.connectionFailed(scrubbed)
+            }
+        } onCancel: {
+            currentTask.cancel(with: .normalClosure, reason: nil)
         }
     }
 
     public func receiveText() async throws -> String {
+        try Task.checkCancellation()
         let currentTask = task
         return try await withTaskCancellationHandler {
             do {
+                try Task.checkCancellation()
                 let message = try await currentTask.receive()
                 switch message {
                 case .string(let text):
@@ -80,6 +140,9 @@ public final class URLSessionGeminiLiveTransport: GeminiLiveTransport, @unchecke
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
                 let rawCode = currentTask.closeCode.rawValue
                 let closeCode: Int? = rawCode == 0 ? nil : rawCode
                 let reason = currentTask.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? String(describing: error)
@@ -92,15 +155,79 @@ public final class URLSessionGeminiLiveTransport: GeminiLiveTransport, @unchecke
     }
 
     public func close() async {
-        let alreadyClosed = lock.withLock {
+        let (alreadyClosed, pingToCancel) = lock.withLock { () -> (Bool, Task<Void, Never>?) in
             let prev = closed
             closed = true
-            return prev
+            let existingPing = pingTask
+            pingTask = nil
+            return (prev, existingPing)
         }
 
+        pingToCancel?.cancel()
         if !alreadyClosed {
             task.cancel(with: .normalClosure, reason: nil)
             session.invalidateAndCancel()
+        }
+    }
+
+    private func isClosed() -> Bool {
+        lock.withLock { closed }
+    }
+
+    private func sendKeepalivePing(timeout: TimeInterval) async -> Bool {
+        guard !isClosed(), !Task.isCancelled else { return false }
+        let wsTask = task
+        let timeoutNanos = UInt64(timeout * 1_000_000_000)
+
+        final class PingContinuationBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Bool, Never>?
+            private var resolved = false
+            private var result = false
+
+            func attach(_ cont: CheckedContinuation<Bool, Never>) {
+                let immediate: Bool? = lock.withLock {
+                    if resolved { return result }
+                    continuation = cont
+                    return nil
+                }
+                if let immediate {
+                    cont.resume(returning: immediate)
+                }
+            }
+
+            func resolve(_ value: Bool) {
+                let cont: CheckedContinuation<Bool, Never>? = lock.withLock {
+                    guard !resolved else { return nil }
+                    resolved = true
+                    result = value
+                    let pending = continuation
+                    continuation = nil
+                    return pending
+                }
+                cont?.resume(returning: value)
+            }
+        }
+
+        let box = PingContinuationBox()
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: timeoutNanos)
+            box.resolve(false)
+        }
+        defer {
+            timeoutTask.cancel()
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.attach(continuation)
+                wsTask.sendPing { error in
+                    box.resolve(error == nil)
+                }
+            }
+        } onCancel: {
+            timeoutTask.cancel()
+            box.resolve(false)
         }
     }
 }
@@ -212,6 +339,10 @@ public final class GeminiLiveClient: @unchecked Sendable {
             events.append(.setupComplete)
         }
 
+        if let goAway = root["goAway"] as? [String: Any] {
+            events.append(.goAway(timeLeft: goAway["timeLeft"] as? String))
+        }
+
         if let voiceActivity = root["voiceActivity"] as? [String: Any],
            let type = voiceActivity["type"] as? String {
             let offset = voiceActivity["audioOffset"] as? String
@@ -251,6 +382,14 @@ public final class GeminiLiveClient: @unchecked Sendable {
         setupTimeout: Duration = .seconds(8)
     ) async throws {
         await close()
+        try Task.checkCancellation()
+
+        let setupJSON = try Self.buildSetupPayload(
+            model: model,
+            mode: mode,
+            languageCodes: languageCodes,
+            customVocabulary: customVocabulary
+        )
 
         let transport = transportFactory(endpointURL, apiKey)
         stateLock.withLock {
@@ -260,16 +399,11 @@ public final class GeminiLiveClient: @unchecked Sendable {
 
         let raceState = SetupRaceState()
         do {
-            let setupJSON = try Self.buildSetupPayload(
-                model: model,
-                mode: mode,
-                languageCodes: languageCodes,
-                customVocabulary: customVocabulary
-            )
-            try await transport.sendText(setupJSON)
-
+            try Task.checkCancellation()
             try await withThrowingTaskGroup(of: Bool.self) { group in
                 group.addTask {
+                    try Task.checkCancellation()
+                    try await transport.sendText(setupJSON)
                     while !Task.isCancelled {
                         let raw = try await transport.receiveText()
                         let events = Self.parseServerEvents(from: raw)
@@ -300,14 +434,14 @@ public final class GeminiLiveClient: @unchecked Sendable {
             if raceState.didTimeout {
                 throw GeminiLiveError.setupTimeout
             }
+            if Task.isCancelled || error is CancellationError {
+                throw CancellationError()
+            }
             if let liveError = error as? GeminiLiveError {
                 if case let .transportClosed(code, reason) = liveError {
                     throw GeminiLiveError.setupRejected(closeCode: code, reason: reason)
                 }
                 throw liveError
-            }
-            if error is CancellationError {
-                throw CancellationError()
             }
             let scrubbed = SecretScrubber.scrub(String(describing: error), apiKey: apiKey)
             throw GeminiLiveError.connectionFailed(scrubbed)
@@ -366,6 +500,8 @@ public final class GeminiLiveClient: @unchecked Sendable {
             try await transport.sendText(payload)
         } catch let liveError as GeminiLiveError {
             throw liveError
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw GeminiLiveError.connectionFailed(scrubError(error))
         }
@@ -379,6 +515,8 @@ public final class GeminiLiveClient: @unchecked Sendable {
             try await transport.sendText(Self.buildAudioStreamEndPayload())
         } catch let liveError as GeminiLiveError {
             throw liveError
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw GeminiLiveError.connectionFailed(scrubError(error))
         }

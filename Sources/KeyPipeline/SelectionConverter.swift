@@ -56,7 +56,19 @@ public extension AccessibilitySelecting {
     }
 
     func tryReplaceTrailingTextOutcome(_ expectedOriginal: String, with replacement: String) -> AXRangeReplacementOutcome {
-        tryReplaceTrailingText(expectedOriginal, with: replacement) ? .replaced : .unchangedFallbackSafe
+        if tryReplaceTrailingText(expectedOriginal, with: replacement) {
+            return .replaced
+        }
+        if let match = readWordBeforeCaret(),
+           (match.word + match.trailingSpaces) == expectedOriginal {
+            return replaceRangeOutcome(
+                utf16Location: match.utf16Location,
+                utf16Length: match.utf16Length,
+                expectedOriginal: expectedOriginal,
+                with: replacement
+            )
+        }
+        return .unchangedFallbackSafe
     }
 
     func readWordBeforeCaret() -> WordBeforeCaret? {
@@ -708,7 +720,9 @@ public final class SelectionConverter: @unchecked Sendable {
     public static func convertText(
         _ text: String,
         currentLanguage: Language,
-        mapper: LayoutMapper = LayoutMapper()
+        mapper: LayoutMapper = LayoutMapper(),
+        thaiLayout: KeyboardLayoutID = .thaiKedmanee,
+        englishLayout: KeyboardLayoutID = .usQwerty
     ) -> (converted: String, targetLanguage: Language) {
         var thaiCount = 0
         var asciiAlphaCount = 0
@@ -726,20 +740,20 @@ public final class SelectionConverter: @unchecked Sendable {
         let targetLanguage: Language
 
         if thaiCount > asciiAlphaCount {
-            from = .thaiKedmanee
-            to = .usQwerty
+            from = thaiLayout
+            to = englishLayout
             targetLanguage = .english
         } else if asciiAlphaCount > thaiCount {
-            from = .usQwerty
-            to = .thaiKedmanee
+            from = englishLayout
+            to = thaiLayout
             targetLanguage = .thai
         } else if currentLanguage == .thai {
-            from = .thaiKedmanee
-            to = .usQwerty
+            from = thaiLayout
+            to = englishLayout
             targetLanguage = .english
         } else {
-            from = .usQwerty
-            to = .thaiKedmanee
+            from = englishLayout
+            to = thaiLayout
             targetLanguage = .thai
         }
 
@@ -753,7 +767,10 @@ public final class SelectionConverter: @unchecked Sendable {
         inputSourceController: (any InputSourceControlling)?,
         preferAXRangeReplacement: Bool = true,
         fallbackReplace: ((_ match: WordBeforeCaret, _ convertedWord: String, _ targetLanguage: Language) throws -> Bool)? = nil,
-        isCancelled: (@Sendable () -> Bool)? = nil
+        isCancelled: (@Sendable () -> Bool)? = nil,
+        thaiLayout: KeyboardLayoutID = .thaiKedmanee,
+        englishLayout: KeyboardLayoutID = .usQwerty,
+        onAXReplaced: ((_ match: WordBeforeCaret, _ convertedWord: String, _ targetLanguage: Language) -> Void)? = nil
     ) throws -> SelectionConversionResult? {
         if isCancelled?() == true {
             return nil
@@ -771,7 +788,9 @@ public final class SelectionConverter: @unchecked Sendable {
         let (convertedWord, targetLanguage) = Self.convertText(
             match.word,
             currentLanguage: currentLanguage,
-            mapper: mapper
+            mapper: mapper,
+            thaiLayout: thaiLayout,
+            englishLayout: englishLayout
         )
         guard convertedWord != match.word else {
             return nil
@@ -814,7 +833,7 @@ public final class SelectionConverter: @unchecked Sendable {
                 method: .accessibility
             )
         case .replaced:
-            break
+            onAXReplaced?(match, convertedWord, targetLanguage)
         }
 
         if isCancelled?() == true {
@@ -827,6 +846,10 @@ public final class SelectionConverter: @unchecked Sendable {
                 try inputSourceController.selectLanguage(targetLanguage)
             } else {
                 try inputSourceController.selectLanguageFromWorker(targetLanguage, isCancelled: cancelled)
+                _ = inputSourceController.waitForPendingWorkerSwitch(
+                    timeout: .milliseconds(40),
+                    isCancelled: cancelled
+                )
             }
         }
         return SelectionConversionResult(
@@ -841,7 +864,9 @@ public final class SelectionConverter: @unchecked Sendable {
     public func convertActiveSelection(
         currentLanguage: Language,
         inputSourceController: (any InputSourceControlling)?,
-        isCancelled: (@Sendable () -> Bool)? = nil
+        isCancelled: (@Sendable () -> Bool)? = nil,
+        thaiLayout: KeyboardLayoutID = .thaiKedmanee,
+        englishLayout: KeyboardLayoutID = .usQwerty
     ) throws -> SelectionConversionResult? {
         if isCancelled?() == true {
             return nil
@@ -857,7 +882,9 @@ public final class SelectionConverter: @unchecked Sendable {
             let (converted, targetLanguage) = Self.convertText(
                 selected,
                 currentLanguage: currentLanguage,
-                mapper: mapper
+                mapper: mapper,
+                thaiLayout: thaiLayout,
+                englishLayout: englishLayout
             )
             switch axClient.writeSelectedTextOutcome(converted) {
             case .replaced:
@@ -922,7 +949,9 @@ public final class SelectionConverter: @unchecked Sendable {
         let (converted, targetLanguage) = Self.convertText(
             copied,
             currentLanguage: currentLanguage,
-            mapper: mapper
+            mapper: mapper,
+            thaiLayout: thaiLayout,
+            englishLayout: englishLayout
         )
 
         pasteboard.writeString(converted)

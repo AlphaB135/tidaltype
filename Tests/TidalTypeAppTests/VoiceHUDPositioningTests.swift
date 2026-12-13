@@ -221,4 +221,21 @@ struct VoiceHUDPositioningTests {
         #expect(VoiceHUDPlacement.caretLocation(from: CFRange(location: 0, length: 0)) == 0)
         #expect(VoiceHUDPlacement.caretLocation(from: CFRange(location: 10, length: 4)) == 14)
     }
+
+    @Test("Audit #11: VoiceHUDPlacement refreshes anchor on new session during error HUD and preserves anchor within active session")
+    func anchorRefreshDecisionHandlesErrorWindowAndActiveTransitions() {
+        // Hidden HUD or missing mouse cache always refreshes
+        #expect(VoiceHUDPlacement.shouldRefreshAnchor(isVisible: false, hasCachedMouse: false, wasErrorHUD: false, nextState: .connecting) == true)
+        #expect(VoiceHUDPlacement.shouldRefreshAnchor(isVisible: true, hasCachedMouse: false, wasErrorHUD: false, nextState: .listening) == true)
+
+        // Starting a new session while an error HUD is still visible must refresh caret & mouse
+        #expect(VoiceHUDPlacement.shouldRefreshAnchor(isVisible: true, hasCachedMouse: true, wasErrorHUD: true, nextState: .connecting) == true)
+        #expect(VoiceHUDPlacement.shouldRefreshAnchor(isVisible: true, hasCachedMouse: true, wasErrorHUD: true, nextState: .listening) == true)
+        #expect(VoiceHUDPlacement.shouldRefreshAnchor(isVisible: true, hasCachedMouse: true, wasErrorHUD: false, nextState: .connecting) == true)
+
+        // Active session transitions keep stable anchor
+        #expect(VoiceHUDPlacement.shouldRefreshAnchor(isVisible: true, hasCachedMouse: true, wasErrorHUD: false, nextState: .listening) == false)
+        #expect(VoiceHUDPlacement.shouldRefreshAnchor(isVisible: true, hasCachedMouse: true, wasErrorHUD: false, nextState: .finishing) == false)
+        #expect(VoiceHUDPlacement.shouldRefreshAnchor(isVisible: true, hasCachedMouse: true, wasErrorHUD: false, nextState: .error("transient")) == false)
+    }
 }

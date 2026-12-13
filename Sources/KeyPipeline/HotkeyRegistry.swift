@@ -833,6 +833,22 @@ public final class HotkeyRegistry: @unchecked Sendable {
         }
     }
 
+    private static func isSuppressedModifierStillPressed(
+        ptt: HotkeyBinding,
+        checker: any ModifierKeyStateChecking
+    ) -> Bool {
+        if let targetKeyCode = ptt.keyCode {
+            if checker.isKeyPressed(keyCode: targetKeyCode) != false {
+                return true
+            }
+            let codes = HotkeyBinding.modifierKeyCodes(for: ptt.modifiers)
+            return codes.contains { $0 != targetKeyCode && checker.isKeyPressed(keyCode: $0) == true }
+        }
+        let codes = HotkeyBinding.modifierKeyCodes(for: ptt.modifiers)
+        guard !codes.isEmpty else { return false }
+        return codes.contains { checker.isKeyPressed(keyCode: $0) != false }
+    }
+
     public func reconcileActivePushToTalkState(cancelPendingIfAny: Bool = false) {
         var fireUpCb: (@Sendable () -> Void)?
         lock.lock()
@@ -840,42 +856,63 @@ public final class HotkeyRegistry: @unchecked Sendable {
             pendingModifierHold = nil
             pressedModifierKeyCodes.removeAll()
             pttEpoch &+= 1
-            suppressedModifierUntilRelease = true
-        }
-        guard isPushToTalkActive,
-              let ptt = bindings[.pushToTalk],
-              ptt.isModifierOnly,
-              let checker = modifierKeyStateChecker else {
-            lock.unlock()
-            return
-        }
-
-        let stillPressed: Bool
-        if let targetKeyCode = ptt.keyCode {
-            stillPressed = checker.isKeyPressed(keyCode: targetKeyCode) != false
-        } else {
-            let individualFlags: [HotkeyModifiers] = [.command, .option, .control, .shift, .function]
-            var allFlagsPressed = true
-            for flag in individualFlags where ptt.modifiers.contains(flag) {
-                let flagCodes = HotkeyBinding.modifierKeyCodes(for: flag)
-                if !flagCodes.isEmpty {
-                    let anyPressed = flagCodes.contains { checker.isKeyPressed(keyCode: $0) != false }
-                    if !anyPressed {
-                        allFlagsPressed = false
-                        break
-                    }
+            if let ptt = bindings[.pushToTalk], ptt.isModifierOnly, let checker = modifierKeyStateChecker {
+                if Self.isSuppressedModifierStillPressed(ptt: ptt, checker: checker) {
+                    suppressedModifierUntilRelease = true
+                    armWatchdogLocked()
                 }
+            } else {
+                suppressedModifierUntilRelease = true
             }
-            stillPressed = allFlagsPressed
         }
 
-        if !stillPressed {
-            isPushToTalkActive = false
-            pendingModifierHold = nil
-            pressedModifierKeyCodes.removeAll()
-            pttEpoch &+= 1
+        if suppressedModifierUntilRelease,
+           let ptt = bindings[.pushToTalk],
+           ptt.isModifierOnly,
+           let checker = modifierKeyStateChecker,
+           !Self.isSuppressedModifierStillPressed(ptt: ptt, checker: checker) {
+            suppressedModifierUntilRelease = false
+        }
+
+        if isPushToTalkActive,
+           let ptt = bindings[.pushToTalk],
+           let checker = modifierKeyStateChecker {
+            let stillPressed: Bool
+            if ptt.isModifierOnly {
+                if let targetKeyCode = ptt.keyCode {
+                    stillPressed = checker.isKeyPressed(keyCode: targetKeyCode) != false
+                } else {
+                    let individualFlags: [HotkeyModifiers] = [.command, .option, .control, .shift, .function]
+                    var allFlagsPressed = true
+                    for flag in individualFlags where ptt.modifiers.contains(flag) {
+                        let flagCodes = HotkeyBinding.modifierKeyCodes(for: flag)
+                        if !flagCodes.isEmpty {
+                            let anyPressed = flagCodes.contains { checker.isKeyPressed(keyCode: $0) != false }
+                            if !anyPressed {
+                                allFlagsPressed = false
+                                break
+                            }
+                        }
+                    }
+                    stillPressed = allFlagsPressed
+                }
+            } else if let pttKey = ptt.keyCode {
+                stillPressed = checker.isKeyPressed(keyCode: pttKey) != false
+            } else {
+                stillPressed = true
+            }
+
+            if !stillPressed {
+                isPushToTalkActive = false
+                pendingModifierHold = nil
+                pressedModifierKeyCodes.removeAll()
+                pttEpoch &+= 1
+                fireUpCb = _onPushToTalkUp
+            }
+        }
+
+        if !isPushToTalkActive && !suppressedModifierUntilRelease {
             disarmWatchdogLocked()
-            fireUpCb = _onPushToTalkUp
         }
         lock.unlock()
 
@@ -888,7 +925,7 @@ public final class HotkeyRegistry: @unchecked Sendable {
 
     private func armWatchdogLocked() {
         disarmWatchdogLocked()
-        guard modifierKeyStateChecker != nil, isPushToTalkActive else { return }
+        guard modifierKeyStateChecker != nil, isPushToTalkActive || suppressedModifierUntilRelease else { return }
         let timer = DispatchSource.makeTimerSource(queue: callbackQueue)
         timer.schedule(deadline: .now() + Self.watchdogInterval, repeating: Self.watchdogInterval)
         timer.setEventHandler { [weak self] in
@@ -985,6 +1022,9 @@ public final class HotkeyRegistry: @unchecked Sendable {
                     if suppressedModifierUntilRelease {
                         if activeModifiers.intersection(ptt.modifiers).isEmpty {
                             suppressedModifierUntilRelease = false
+                            if !isPushToTalkActive {
+                                disarmWatchdogLocked()
+                            }
                         }
                     } else if !isPushToTalkActive {
                         if let pending = pendingModifierHold {
@@ -996,6 +1036,7 @@ public final class HotkeyRegistry: @unchecked Sendable {
                                 pttEpoch &+= 1
                                 if stillHoldsMods {
                                     suppressedModifierUntilRelease = true
+                                    armWatchdogLocked()
                                 }
                             }
                         } else if let targetKeyCode = ptt.keyCode {
@@ -1060,7 +1101,7 @@ public final class HotkeyRegistry: @unchecked Sendable {
                                 pressedModifierKeyCodes.removeAll()
                                 suppressedModifierUntilRelease = true
                                 pttEpoch &+= 1
-                                disarmWatchdogLocked()
+                                armWatchdogLocked()
                                 actionToFire = .pttCancel
                             }
                         } else if !exactMods {
@@ -1069,7 +1110,7 @@ public final class HotkeyRegistry: @unchecked Sendable {
                             pressedModifierKeyCodes.removeAll()
                             suppressedModifierUntilRelease = true
                             pttEpoch &+= 1
-                            disarmWatchdogLocked()
+                            armWatchdogLocked()
                             actionToFire = .pttCancel
                         }
                     }
@@ -1079,13 +1120,14 @@ public final class HotkeyRegistry: @unchecked Sendable {
                         pressedModifierKeyCodes.removeAll()
                         suppressedModifierUntilRelease = true
                         pttEpoch &+= 1
+                        armWatchdogLocked()
                     } else if isPushToTalkActive {
                         if keyCode == Self.escapeKeyCode {
                             isPushToTalkActive = false
                             pressedModifierKeyCodes.removeAll()
                             suppressedModifierUntilRelease = true
                             pttEpoch &+= 1
-                            disarmWatchdogLocked()
+                            armWatchdogLocked()
                             actionToFire = .pttCancel
                             disposition = .consume
                         } else {
@@ -1093,7 +1135,7 @@ public final class HotkeyRegistry: @unchecked Sendable {
                             pressedModifierKeyCodes.removeAll()
                             suppressedModifierUntilRelease = true
                             pttEpoch &+= 1
-                            disarmWatchdogLocked()
+                            armWatchdogLocked()
                             actionToFire = .pttCancel
                             disposition = .passThrough
                         }
@@ -1103,17 +1145,20 @@ public final class HotkeyRegistry: @unchecked Sendable {
                 if type == .keyDown {
                     if isPushToTalkActive && keyCode == Self.escapeKeyCode {
                         isPushToTalkActive = false
+                        disarmWatchdogLocked()
                         actionToFire = .pttCancel
                         disposition = .consume
                     } else if keyCode == pttKey && (activeModifiers == ptt.modifiers || (isPushToTalkActive && isARepeat)) {
                         if !isARepeat && !isPushToTalkActive {
                             isPushToTalkActive = true
+                            armWatchdogLocked()
                             actionToFire = .pttDown
                         }
                         disposition = .consume
                     }
                 } else if type == .keyUp && isPushToTalkActive && keyCode == pttKey {
                     isPushToTalkActive = false
+                    disarmWatchdogLocked()
                     actionToFire = .pttUp
                     disposition = .consume
                 }

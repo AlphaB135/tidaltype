@@ -112,6 +112,46 @@ struct HotkeyUITests {
         #expect(comboOnly.handleKeyDown(keyCode: 42, modifiers: [.control, .option]) == .captured(.defaultCycleMode))
     }
 
+    @Test("Audit #8: HotkeyRecorderSession rejects bare non-function keys and accepts F1-F20")
+    func recorderRejectsBareKeysAndAllowsFunctionKeys() {
+        for allowsModifierOnly in [false, true] {
+            var session = HotkeyRecorderSession(allowsModifierOnly: allowsModifierOnly)
+
+            // Bare non-function keys (Space, A, Return, Tab, Delete) must be ignored
+            for bareKeyCode: UInt16 in [49, 0, 36, 48, 51] {
+                #expect(session.handleKeyDown(keyCode: bareKeyCode, modifiers: []) == .ignored)
+            }
+
+            // Bare navigation/arrow keys carrying macOS .function flag must still be ignored
+            for arrowKeyCode: UInt16 in [123, 124, 125, 126] {
+                #expect(session.handleKeyDown(keyCode: arrowKeyCode, modifiers: [.function]) == .ignored)
+            }
+
+            // All F1-F20 function keys are accepted with empty or .function modifiers
+            #expect(HotkeyRecorderSession.functionKeyCodes.count == 20)
+            for fnKeyCode in HotkeyRecorderSession.functionKeyCodes {
+                #expect(
+                    session.handleKeyDown(keyCode: fnKeyCode, modifiers: [])
+                        == .captured(HotkeyBinding(keyCode: fnKeyCode, modifiers: [], isModifierOnly: false))
+                )
+                #expect(
+                    session.handleKeyDown(keyCode: fnKeyCode, modifiers: [.function])
+                        == .captured(HotkeyBinding(keyCode: fnKeyCode, modifiers: [.function], isModifierOnly: false))
+                )
+            }
+
+            // Regular keys with standard modifiers remain accepted
+            #expect(
+                session.handleKeyDown(keyCode: 0, modifiers: [.command])
+                    == .captured(HotkeyBinding(keyCode: 0, modifiers: [.command], isModifierOnly: false))
+            )
+            #expect(
+                session.handleKeyDown(keyCode: 49, modifiers: [.option])
+                    == .captured(HotkeyBinding(keyCode: 49, modifiers: [.option], isModifierOnly: false))
+            )
+        }
+    }
+
     @Test("HotkeyDisplayCopy updates onboarding, menu bar, and settings text dynamically without emojis or AI-slop")
     func displayCopyReflectsActiveBinding() {
         let defaultDetail = HotkeyDisplayCopy.onboardingMicrophoneDetail(pushToTalkBinding: .defaultPushToTalk)

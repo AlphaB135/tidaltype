@@ -242,6 +242,9 @@ public final class TaggedCGEventInjector: TextInjecting, @unchecked Sendable {
         let saved = clipboard.snapshot()
         clipboard.writeString(text)
         let writtenChangeCount = clipboard.changeCount
+        defer {
+            clipboard.restore(saved, expectedChangeCount: writtenChangeCount)
+        }
 
         try poster.postKeyEvent(
             virtualKey: Self.pasteKeyCode,
@@ -263,7 +266,6 @@ public final class TaggedCGEventInjector: TextInjecting, @unchecked Sendable {
                 Thread.sleep(forTimeInterval: seconds)
             }
         }
-        clipboard.restore(saved, expectedChangeCount: writtenChangeCount)
     }
 
     public static func chunkUTF16(

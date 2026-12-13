@@ -105,6 +105,7 @@ public final class KeyPipelineController: @unchecked Sendable {
     public var onEventTapAvailabilityChanged: (@Sendable (Bool) -> Void)?
     public var onTapDisabledRecovered: (@Sendable () -> Void)?
     public var onUserDictionariesChanged: (@Sendable () -> Void)?
+    public var onExternalLanguageChange: (@Sendable (Language) -> Void)?
 
     public convenience init() {
         self.init(
@@ -246,12 +247,20 @@ public final class KeyPipelineController: @unchecked Sendable {
             tisController.onLayoutSnapshotChanged = { [weak self] snapshot in
                 self?.translator.updateLayoutSnapshot(snapshot)
             }
+            tisController.onPreferredLayoutsChanged = { [weak self] thai, english in
+                self?.translator.updatePreferredLayouts(thai: thai, english: english)
+            }
             tisController.onExternalLanguageChange = { [weak self] lang in
                 guard let self else { return }
+                guard self.isActiveStartEpoch(myEpoch) else { return }
                 if self.isEventTapActive {
                     self.wakeSignal.enqueue(.externalLanguageChanged(lang))
                 } else {
+                    self.autoLearnManager.discardStaged(resetCycle: true)
                     self.currentWordBufferIfInitialized()?.reset()
+                }
+                if let lang {
+                    self.onExternalLanguageChange?(lang)
                 }
             }
             guard isActiveStartEpoch(myEpoch) else {
@@ -259,6 +268,8 @@ public final class KeyPipelineController: @unchecked Sendable {
                 return
             }
             tisController.startObserving(sessionID: tisSession)
+            let seededLayouts = tisController.preferredLayouts()
+            translator.updatePreferredLayouts(thai: seededLayouts.thai, english: seededLayouts.english)
         }
 
         guard isActiveStartEpoch(myEpoch) else {
@@ -346,6 +357,16 @@ public final class KeyPipelineController: @unchecked Sendable {
         hook.onTapDisabledRecovered = { [weak self] in
             self?.onTapDisabledRecovered?()
         }
+        hook.onTapTerminated = { [weak self, weak hook] in
+            guard let self, let hook else { return }
+            self.stateLock.lock()
+            let isCurrentHook = (self.eventTapHook === hook) && self._isRunning
+            self.stateLock.unlock()
+            guard isCurrentHook else { return }
+            self.onEventTapAvailabilityChanged?(false)
+        }
+
+        _ = wakeSignal.drainWithoutWaiting()
 
         stateLock.lock()
         self.workerThread = worker
@@ -412,13 +433,17 @@ public final class KeyPipelineController: @unchecked Sendable {
         guard let existingHook else {
             throw KeyPipelineError.eventTapCreationFailed
         }
-        let active = existingHook.isActive || existingHook.start()
+        let wasActive = existingHook.isActive
+        let active = wasActive || existingHook.start()
         if !isActiveStartEpoch(epoch) {
             existingHook.stop()
             throw KeyPipelineError.eventTapCreationFailed
         }
         if !active {
             throw KeyPipelineError.eventTapCreationFailed
+        }
+        if !wasActive {
+            onEventTapAvailabilityChanged?(true)
         }
     }
 
@@ -452,6 +477,7 @@ public final class KeyPipelineController: @unchecked Sendable {
         if let tisController = inputSourceController as? TISInputSourceController {
             tisController.stopObserving()
         }
+        _ = wakeSignal.drainWithoutWaiting()
         _ = recoveryCoordinator.drainAndReset()
         autoLearnManager.discardStaged(resetCycle: true)
         currentWordBufferIfInitialized()?.reset()
@@ -499,6 +525,7 @@ public final class KeyPipelineController: @unchecked Sendable {
         let activeBundle = perAppRuleStore.activeBundleIdentifier
         let granularity = perAppRuleStore.resolvedDeletionGranularity(for: activeBundle)
         let preferAX = perAppRuleStore.resolvedPreferAXRangeReplacement(for: activeBundle)
+        let layouts = activeLayouts()
 
         if !buffer.isEmpty {
             let previousSnapshot = buffer.lastSwitchableWord
@@ -507,7 +534,7 @@ public final class KeyPipelineController: @unchecked Sendable {
                 let preservedPrefix = buffer.consumeLastPreservedPrefix()
                 let lockedClosingUndo = buffer.consumeLastLockedClosingDelimiterUndoContext()
                 let cleanReplacement = Self.stripPreservedPrefix(preservedPrefix, from: replacement)
-                let layouts = activeLayouts()
+                var committed = false
                 let performed: Bool
                 do {
                     performed = try performReplacement(
@@ -523,6 +550,7 @@ public final class KeyPipelineController: @unchecked Sendable {
                         expectedSequence: nil,
                         useRecoveryCoordinator: isEventTapActive,
                         onCommitted: { [self] in
+                            committed = true
                             autoLearnManager.discardStaged(resetCycle: true)
                             autoLearnManager.stageFromManualConvert(
                                 candidate: cleanReplacement,
@@ -538,8 +566,10 @@ public final class KeyPipelineController: @unchecked Sendable {
                         isCancelled: isCancelled
                     )
                 } catch {
-                    autoLearnManager.discardStaged(resetCycle: true)
-                    buffer.restoreSwitchableWord(previousSnapshot)
+                    if !committed {
+                        autoLearnManager.discardStaged(resetCycle: true)
+                        buffer.restoreSwitchableWord(previousSnapshot)
+                    }
                     throw error
                 }
                 guard performed else {
@@ -562,7 +592,9 @@ public final class KeyPipelineController: @unchecked Sendable {
             return try selectionConverter.convertActiveSelection(
                 currentLanguage: currentLang,
                 inputSourceController: inputSourceController,
-                isCancelled: isCancelled
+                isCancelled: isCancelled,
+                thaiLayout: layouts.thai,
+                englishLayout: layouts.english
             )
         }
 
@@ -574,7 +606,7 @@ public final class KeyPipelineController: @unchecked Sendable {
                 let preservedPrefix = buffer.consumeLastPreservedPrefix()
                 let lockedClosingUndo = buffer.consumeLastLockedClosingDelimiterUndoContext()
                 let cleanReplacement = Self.stripPreservedPrefix(preservedPrefix, from: replacement)
-                let layouts = activeLayouts()
+                var committed = false
                 let performed: Bool
                 do {
                     performed = try performReplacement(
@@ -590,6 +622,7 @@ public final class KeyPipelineController: @unchecked Sendable {
                         expectedSequence: nil,
                         useRecoveryCoordinator: isEventTapActive,
                         onCommitted: { [self] in
+                            committed = true
                             if wasExpectingToggleBack {
                                 autoLearnManager.handleToggleBack()
                             } else {
@@ -608,8 +641,10 @@ public final class KeyPipelineController: @unchecked Sendable {
                         isCancelled: isCancelled
                     )
                 } catch {
-                    autoLearnManager.discardStaged(resetCycle: true)
-                    buffer.restoreSwitchableWord(previousSnapshot)
+                    if !committed {
+                        autoLearnManager.discardStaged(resetCycle: true)
+                        buffer.restoreSwitchableWord(previousSnapshot)
+                    }
                     throw error
                 }
                 guard performed else {
@@ -628,6 +663,7 @@ public final class KeyPipelineController: @unchecked Sendable {
 
         let wasExpectingToggleBack = autoLearnManager.isExpectingToggleBack
         var handledViaFallback = false
+        var handledViaAXReplaced = false
         if let axWordResult = try selectionConverter.convertWordBeforeCaret(
             currentLanguage: currentLang,
             inputSourceController: inputSourceController,
@@ -641,7 +677,6 @@ public final class KeyPipelineController: @unchecked Sendable {
                 }
                 let bsCount = WordBuffer.backspaceCount(for: match.word, granularity: granularity)
                     + match.trailingSpaces.count
-                let layouts = activeLayouts()
                 let performed = try performReplacement(
                     targetLanguage: targetLanguage,
                     original: match.word,
@@ -692,13 +727,62 @@ public final class KeyPipelineController: @unchecked Sendable {
                 )
                 return true
             },
-            isCancelled: isCancelled
-        ) {
-            if !handledViaFallback {
+            isCancelled: isCancelled,
+            thaiLayout: layouts.thai,
+            englishLayout: layouts.english,
+            onAXReplaced: { [self] match, convertedWord, targetLanguage in
+                handledViaAXReplaced = true
+                if inputSourceController == nil {
+                    stateLock.lock()
+                    _fallbackLanguage = targetLanguage
+                    stateLock.unlock()
+                }
+                let record = CorrectionRecord(
+                    originalRawText: match.word,
+                    replacementText: convertedWord,
+                    originalLanguage: currentLang,
+                    targetLanguage: targetLanguage,
+                    learnedWord: nil,
+                    leadingPreservedText: "",
+                    trailingText: match.trailingSpaces,
+                    deletionGranularity: granularity
+                )
+                undoManager.recordCorrection(record)
+                onCorrectionApplied?(record)
+                let snapThai = (targetLanguage == .thai) ? convertedWord : match.word
+                let snapEnglish = (targetLanguage == .english) ? convertedWord : match.word
+                buffer.restoreSwitchableWord(
+                    SwitchableWordSnapshot(
+                        rawText: convertedWord,
+                        thaiText: snapThai,
+                        englishText: snapEnglish,
+                        currentLanguage: targetLanguage,
+                        trailingSpaceCount: match.trailingSpaces.count,
+                        wasAutoCorrected: false,
+                        autoCorrectedFromText: nil,
+                        precedingScalar: nil
+                    )
+                )
                 if wasExpectingToggleBack {
                     autoLearnManager.handleToggleBack()
                 } else {
-                    let layouts = activeLayouts()
+                    autoLearnManager.stageFromManualConvert(
+                        candidate: convertedWord,
+                        language: targetLanguage,
+                        thaiFilter: buffer.thaiFilter,
+                        englishFilter: buffer.englishFilter,
+                        thaiUserDictionary: thaiUserDictionary,
+                        englishUserDictionary: englishUserDictionary,
+                        thaiLayout: layouts.thai,
+                        englishLayout: layouts.english
+                    )
+                }
+            }
+        ) {
+            if !handledViaFallback && !handledViaAXReplaced {
+                if wasExpectingToggleBack {
+                    autoLearnManager.handleToggleBack()
+                } else {
                     autoLearnManager.stageFromManualConvert(
                         candidate: axWordResult.converted,
                         language: axWordResult.targetLanguage,
@@ -718,7 +802,9 @@ public final class KeyPipelineController: @unchecked Sendable {
         return try selectionConverter.convertActiveSelection(
             currentLanguage: currentLang,
             inputSourceController: inputSourceController,
-            isCancelled: isCancelled
+            isCancelled: isCancelled,
+            thaiLayout: layouts.thai,
+            englishLayout: layouts.english
         )
     }
 
@@ -749,9 +835,19 @@ public final class KeyPipelineController: @unchecked Sendable {
             preferAXRangeReplacement: perAppRuleStore.resolvedPreferAXRangeReplacement(for: activeBundle),
             deletionGranularity: perAppRuleStore.resolvedDeletionGranularity(for: activeBundle),
             recoveryCoordinator: isEventTapActive ? recoveryCoordinator : nil,
-            isCancelled: isCancelled
+            isCancelled: isCancelled,
+            onAbandonedBufferedEvents: { [self] events in
+                for event in events where event.kind == .keyDown {
+                    repostConsumedPhysicalKeyEvent(event)
+                }
+            }
         ) else {
             return nil
+        }
+        if inputSourceController == nil {
+            stateLock.lock()
+            _fallbackLanguage = record.originalLanguage
+            stateLock.unlock()
         }
         let coreWord = record.learnedWord ?? AutoLearnValidator.extractCoreWord(from: record.replacementText)
         if !coreWord.isEmpty {
@@ -771,6 +867,7 @@ public final class KeyPipelineController: @unchecked Sendable {
         }
         let currentLang = currentActiveLanguage()
         let granularity = perAppRuleStore.resolvedDeletionGranularity(for: perAppRuleStore.activeBundleIdentifier)
+        let layouts = activeLayouts()
         let translated = (event.kind == .keyDown)
             ? translator.translate(keyCode: event.keyCode, modifiers: event.modifiers, currentLanguage: currentLang)
             : nil
@@ -782,7 +879,9 @@ public final class KeyPipelineController: @unchecked Sendable {
             translated: translated,
             currentLanguage: currentLang,
             correctionMode: effectiveCorrectionMode,
-            deletionGranularity: granularity
+            deletionGranularity: granularity,
+            thaiLayout: layouts.thai,
+            englishLayout: layouts.english
         )
 
         if case let .replace(targetLanguage, original, replacement, trailingText, backspaceCount, _) = outcome {
@@ -953,14 +1052,14 @@ public final class KeyPipelineController: @unchecked Sendable {
     }
 
     private func activeLayouts() -> (thai: KeyboardLayoutID, english: KeyboardLayoutID) {
-        switch translator.currentSnapshot().layoutID {
-        case .dvorak:
-            return (.thaiKedmanee, .dvorak)
-        case .thaiPattachote:
-            return (.thaiPattachote, .usQwerty)
-        case .usQwerty, .thaiKedmanee:
-            return (.thaiKedmanee, .usQwerty)
+        let translatorLayouts = translator.preferredLayouts()
+        if !isRunning, let tis = inputSourceController as? TISInputSourceController {
+            let tisLayouts = tis.preferredLayouts()
+            let thai = (translatorLayouts.thai != .thaiKedmanee) ? translatorLayouts.thai : tisLayouts.thai
+            let english = (translatorLayouts.english != .usQwerty) ? translatorLayouts.english : tisLayouts.english
+            return (thai: thai, english: english)
         }
+        return translatorLayouts
     }
 
     private static func stripPreservedPrefix(_ preservedPrefix: String, from replacement: String) -> String {
@@ -1012,6 +1111,8 @@ public final class KeyPipelineController: @unchecked Sendable {
             autoLearnManager.discardStaged(resetCycle: true)
         case .text:
             if let scalar = translated?.rawScalar, !Self.isAutoLearnWordScalar(scalar) {
+                finalizeAutoLearnIfReady(buffer: buffer)
+            } else if buffer.isEmpty && (buffer.lastSwitchableWord?.trailingSpaceCount ?? 0) > 0 {
                 finalizeAutoLearnIfReady(buffer: buffer)
             } else {
                 autoLearnManager.discardStaged(resetCycle: true)
@@ -1070,6 +1171,7 @@ public final class KeyPipelineController: @unchecked Sendable {
 
         let currentLang = currentActiveLanguage()
         let granularity = perAppRuleStore.resolvedDeletionGranularity(for: perAppRuleStore.activeBundleIdentifier)
+        let layouts = activeLayouts()
         let translated = (event.kind == .keyDown)
             ? translator.translate(keyCode: event.keyCode, modifiers: event.modifiers, currentLanguage: currentLang)
             : nil
@@ -1081,7 +1183,9 @@ public final class KeyPipelineController: @unchecked Sendable {
             translated: translated,
             currentLanguage: currentLang,
             correctionMode: effectiveCorrectionMode,
-            deletionGranularity: granularity
+            deletionGranularity: granularity,
+            thaiLayout: layouts.thai,
+            englishLayout: layouts.english
         )
 
         if case let .replace(targetLanguage, original, replacement, trailingText, backspaceCount, _) = outcome {
@@ -1263,11 +1367,17 @@ public final class KeyPipelineController: @unchecked Sendable {
             }
 
             if let taggedInjector = injector as? TaggedCGEventInjector {
+                var postedText = false
                 do {
                     try taggedInjector.replaceWord(backspaceCount: backspaceCount, text: finalText) {
+                        postedText = true
                         try triggerTargetLanguageSwitch()
                     }
                 } catch {
+                    if postedText {
+                        recordCommittedCorrection()
+                        onCommitted?()
+                    }
                     if useRecoveryCoordinator {
                         repostConsumedBufferedEvents(recoveryCoordinator.finishReplacementEarly())
                     }

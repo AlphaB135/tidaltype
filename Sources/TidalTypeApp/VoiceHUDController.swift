@@ -18,14 +18,20 @@ final class VoiceHUDController {
     private let iconView: NSImageView
     private let titleLabel: NSTextField
     private let caretProvider: any CaretRectProviding
+    private let onErrorAutoDismissed: (@MainActor () -> Void)?
 
     private var errorDismissTask: Task<Void, Never>?
     private var cachedAnchorCaretRect: CGRect?
     private var cachedMouseLocation: CGPoint?
     private var isVisible = false
+    private var isShowingErrorHUD = false
 
-    init(caretProvider: any CaretRectProviding = SystemCaretRectProvider()) {
+    init(
+        caretProvider: any CaretRectProviding = SystemCaretRectProvider(),
+        onErrorAutoDismissed: (@MainActor () -> Void)? = nil
+    ) {
         self.caretProvider = caretProvider
+        self.onErrorAutoDismissed = onErrorAutoDismissed
 
         let panel = VoiceHUDPanel(
             contentRect: CGRect(x: 0, y: 0, width: 140, height: 34),
@@ -99,7 +105,12 @@ final class VoiceHUDController {
         }
 
         let screens = VoiceHUDPlacement.currentScreens()
-        if !isVisible || cachedMouseLocation == nil {
+        if VoiceHUDPlacement.shouldRefreshAnchor(
+            isVisible: isVisible,
+            hasCachedMouse: cachedMouseLocation != nil,
+            wasErrorHUD: isShowingErrorHUD,
+            nextState: state
+        ) {
             cachedAnchorCaretRect = caretProvider.focusedCaretRect(screens: screens)
             cachedMouseLocation = NSEvent.mouseLocation
         }
@@ -123,12 +134,14 @@ final class VoiceHUDController {
         panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
         isVisible = true
+        isShowingErrorHUD = (presentation.tone == .error)
 
         if let dismissInterval = presentation.autoDismissInterval {
             errorDismissTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(dismissInterval))
-                guard !Task.isCancelled else { return }
-                self?.hide()
+                guard !Task.isCancelled, let self else { return }
+                self.hide()
+                self.onErrorAutoDismissed?()
             }
         }
     }
@@ -142,6 +155,7 @@ final class VoiceHUDController {
         cachedAnchorCaretRect = nil
         cachedMouseLocation = nil
         isVisible = false
+        isShowingErrorHUD = false
     }
 
     private func apply(presentation: VoiceHUDPresentation) {

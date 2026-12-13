@@ -42,7 +42,7 @@ struct GeneralSettingsTab: View {
                 .pickerStyle(.segmented)
 
                 Toggle("Show correction notifications with Undo action", isOn: Binding(
-                    get: { coordinator.settingsStore.correctionNotificationsEnabled },
+                    get: { coordinator.correctionNotificationsEnabled },
                     set: { coordinator.setCorrectionNotificationsEnabled($0) }
                 ))
             }
@@ -469,12 +469,17 @@ struct WordlistsDictionarySettingsTab: View {
 
                 Spacer()
 
-                Button("Import Word List...") {
+                Button(uiState.isImportingDictionary ? "Importing..." : "Import Word List...") {
                     let urls = WordListImportPanel.selectURLs()
                     guard !urls.isEmpty else { return }
-                    let report = coordinator.importUserDictionaries(from: urls)
-                    uiState.dictionaryImportMessage = report?.summaryText ?? coordinator.statusMessage
+                    uiState.isImportingDictionary = true
+                    Task { @MainActor in
+                        defer { uiState.isImportingDictionary = false }
+                        let report = await coordinator.importUserDictionariesAsync(from: urls)
+                        uiState.dictionaryImportMessage = report?.summaryText ?? coordinator.statusMessage
+                    }
                 }
+                .disabled(uiState.isImportingDictionary)
             }
 
             if let importMessage = uiState.dictionaryImportMessage {
@@ -568,10 +573,12 @@ struct VoiceKeychainSettingsTab: View {
                             Button("Request Access") {
                                 Task {
                                     await coordinator.requestMicrophoneAccess()
-                                    NSApp.windows
-                                        .first { $0.title == "TidalType Settings" }?
-                                        .makeKeyAndOrderFront(nil)
-                                    NSApp.activate(ignoringOtherApps: true)
+                                    if let settingsWindow = NSApp.windows.first(where: {
+                                        $0.title == "TidalType Settings" && $0.isVisible
+                                    }) {
+                                        settingsWindow.makeKeyAndOrderFront(nil)
+                                        NSApp.activate(ignoringOtherApps: true)
+                                    }
                                 }
                             }
                         } else if coordinator.microphoneStatus != .authorized {
@@ -583,7 +590,7 @@ struct VoiceKeychainSettingsTab: View {
                 }
 
                 LabeledContent("Custom Vocabulary Pool") {
-                    Text("\(coordinator.combinedCustomVocabulary(limit: 1000).count) / 1000 words")
+                    Text("\(coordinator.customVocabularyCount) / 1000 words")
                         .foregroundStyle(.secondary)
                 }
 

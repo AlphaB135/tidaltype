@@ -211,6 +211,105 @@ struct UserDictionaryImporterTests {
             #expect(thFilter.isExactMatch)
         }
     }
+
+    @MainActor
+    @Test("Audit #13: Bulk import batch-persists cleanly, runs asynchronously off MainActor, and syncs published lists on partial error")
+    func bulkBatchImportAsyncAndPartialErrorDeferSync() async throws {
+        let suite = "com.tidaltype.tests.importer.audit13.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tidaltype-importer-audit13-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let paths = AppPaths(
+            appSupportDirectory: root.appendingPathComponent("TidalType", isDirectory: true)
+        )
+
+        // 1. Bulk async import of 600 words updates disk, TrieFilter, published word lists, and customVocabularyCount
+        let coordinator = try AppCoordinator(
+            paths: paths,
+            settingsStore: AppSettingsStore(defaults: defaults),
+            keychainStore: ImporterTestKeychain(),
+            launchAtLoginController: ImporterTestLaunchController(),
+            permissionChecker: ImporterTestPermissionChecker(),
+            sleepObserver: ImporterTestSleepObserver(),
+            notificationController: ImporterTestNotificationPoster(),
+            inputSourceController: ImporterTestInputController(),
+            perAppRuleStore: try PerAppRuleStore(storageURL: paths.perAppRulesURL),
+            hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
+            injector: ImporterTestTextInjector(),
+            trustChecker: ImporterTestTrustChecker(),
+            secureInputChecker: ImporterTestSecureChecker(),
+            voiceCoordinator: VoiceTypingCoordinator(),
+            thaiWords: ["สวัสดี"],
+            englishWords: ["hello"],
+            prefixWhitelist: ["pre"]
+        )
+        defer { coordinator.stop() }
+
+        let bulkFile = root.appendingPathComponent("bulk.en.txt")
+        let bulkLines = (0..<600).map { "batchword\($0)" }.joined(separator: "\n") + "\n"
+        try bulkLines.write(to: bulkFile, atomically: true, encoding: .utf8)
+
+        let asyncReport = try #require(await coordinator.importUserDictionariesAsync(from: [bulkFile]))
+        #expect(asyncReport.englishAdded == 600)
+        #expect(coordinator.englishUserWords.count == 600)
+        #expect(coordinator.customVocabularyCount == 600)
+        let persisted = try UserDictionary(fileURL: paths.englishUserDictURL)
+        #expect(persisted.count == 600)
+
+        // 2. If a later file fails to read (invalid UTF-8), pre-read aborts cleanly without half-mutating or desyncing UI
+        let validFile = root.appendingPathComponent("01_valid.en.txt")
+        try "neverpersisted\n".write(to: validFile, atomically: true, encoding: .utf8)
+        let corruptFile = root.appendingPathComponent("02_corrupt.en.txt")
+        try Data([0xFF, 0xFE, 0x80, 0x81]).write(to: corruptFile)
+
+        let failedReport = coordinator.importUserDictionaries(from: [validFile, corruptFile])
+        #expect(failedReport == nil)
+        #expect(!coordinator.englishUserDictionary.contains("neverpersisted"))
+        #expect(coordinator.englishUserWords == coordinator.englishUserDictionary.allWords())
+
+        // 3. Even if Thai dictionary persistence fails AFTER English batch succeeds, defer keeps published lists synced
+        let badThaiURL = root.appendingPathComponent("blocked-parent/user.th.txt")
+        try "blocker".write(to: root.appendingPathComponent("blocked-parent"), atomically: true, encoding: .utf8)
+        let failingThaiCoordinator = try AppCoordinator(
+            paths: paths,
+            settingsStore: AppSettingsStore(defaults: defaults),
+            keychainStore: ImporterTestKeychain(),
+            launchAtLoginController: ImporterTestLaunchController(),
+            permissionChecker: ImporterTestPermissionChecker(),
+            sleepObserver: ImporterTestSleepObserver(),
+            notificationController: ImporterTestNotificationPoster(),
+            inputSourceController: ImporterTestInputController(),
+            perAppRuleStore: try PerAppRuleStore(storageURL: paths.perAppRulesURL),
+            hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
+            injector: ImporterTestTextInjector(),
+            trustChecker: ImporterTestTrustChecker(),
+            secureInputChecker: ImporterTestSecureChecker(),
+            thaiUserDictionary: try UserDictionary(fileURL: badThaiURL),
+            englishUserDictionary: try UserDictionary(fileURL: root.appendingPathComponent("partial.en.txt")),
+            voiceCoordinator: VoiceTypingCoordinator(),
+            thaiWords: ["สวัสดี"],
+            englishWords: ["hello"],
+            prefixWhitelist: ["pre"]
+        )
+        defer { failingThaiCoordinator.stop() }
+
+        let mixedFile = root.appendingPathComponent("mixed.txt")
+        try "partialok\nคำล้มเหลว\n".write(to: mixedFile, atomically: true, encoding: .utf8)
+
+        let partialResult = failingThaiCoordinator.importUserDictionaries(from: [mixedFile])
+        #expect(partialResult == nil)
+        #expect(failingThaiCoordinator.englishUserDictionary.contains("partialok"))
+        #expect(failingThaiCoordinator.englishUserWords.contains("partialok"))
+        #expect(failingThaiCoordinator.englishUserWords == failingThaiCoordinator.englishUserDictionary.allWords())
+        #expect(failingThaiCoordinator.thaiUserWords == failingThaiCoordinator.thaiUserDictionary.allWords())
+        #expect(failingThaiCoordinator.customVocabularyCount == 1)
+    }
 }
 
 private struct ImporterTestSleepObserver: WorkspaceSleepObserving {

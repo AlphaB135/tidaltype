@@ -75,7 +75,8 @@ public final class CorrectionUndoManager: @unchecked Sendable {
         preferAXRangeReplacement: Bool = false,
         deletionGranularity: DeletionGranularity? = nil,
         recoveryCoordinator: ReplacementRecoveryCoordinator? = nil,
-        isCancelled: (@Sendable () -> Bool)? = nil
+        isCancelled: (@Sendable () -> Bool)? = nil,
+        onAbandonedBufferedEvents: (([RawKeyEvent]) -> Void)? = nil
     ) throws -> CorrectionRecord? {
         if isCancelled?() == true {
             return nil
@@ -159,45 +160,74 @@ public final class CorrectionUndoManager: @unchecked Sendable {
                         timeoutOverride: timeoutOverride
                     )
                 }
-                do {
-                    if let inputSourceController {
-                        let cancelled = isCancelled ?? { false }
-                        if Thread.isMainThread {
-                            try inputSourceController.selectLanguage(record.originalLanguage)
-                        } else {
-                            try inputSourceController.selectLanguageFromWorker(record.originalLanguage, isCancelled: cancelled)
-                        }
+                func switchToOriginalLanguage() throws {
+                    guard let inputSourceController else { return }
+                    let cancelled = isCancelled ?? { false }
+                    if Thread.isMainThread {
+                        try inputSourceController.selectLanguage(record.originalLanguage)
+                    } else {
+                        try inputSourceController.selectLanguageFromWorker(record.originalLanguage, isCancelled: cancelled)
                     }
-                } catch {
-                    if let recoveryCoordinator {
-                        _ = recoveryCoordinator.finishReplacementEarly()
-                    }
-                    throw error
                 }
-                do {
-                    try injector.replaceWord(
-                        backspaceCount: backspaceCount,
-                        text: restoreText
-                    )
-                    textRestored = true
-                } catch {
-                    if let recoveryCoordinator {
-                        _ = recoveryCoordinator.finishReplacementEarly()
+
+                func finishEarlyAndReplayBuffered() {
+                    guard let recoveryCoordinator else { return }
+                    let drained = recoveryCoordinator.finishReplacementEarly()
+                    if !drained.isEmpty {
+                        onAbandonedBufferedEvents?(drained)
                     }
-                    if previousLanguage != record.originalLanguage, let inputSourceController {
-                        if Thread.isMainThread {
-                            try? inputSourceController.selectLanguage(previousLanguage)
-                        } else {
-                            try? inputSourceController.selectLanguageFromWorker(previousLanguage, isCancelled: { false })
-                        }
-                    }
-                    throw error
                 }
-                if !Thread.isMainThread {
-                    _ = inputSourceController?.waitForPendingWorkerSwitch(
-                        timeout: .milliseconds(40),
-                        isCancelled: isCancelled ?? { false }
-                    )
+
+                if let taggedInjector = injector as? TaggedCGEventInjector {
+                    do {
+                        try taggedInjector.replaceWord(
+                            backspaceCount: backspaceCount,
+                            text: restoreText,
+                            afterTextPosted: {
+                                textRestored = true
+                                try switchToOriginalLanguage()
+                            }
+                        )
+                    } catch {
+                        finishEarlyAndReplayBuffered()
+                        throw error
+                    }
+                    if !Thread.isMainThread {
+                        _ = inputSourceController?.waitForPendingWorkerSwitch(
+                            timeout: .milliseconds(120),
+                            isCancelled: isCancelled ?? { false }
+                        )
+                    }
+                } else {
+                    do {
+                        try switchToOriginalLanguage()
+                    } catch {
+                        finishEarlyAndReplayBuffered()
+                        throw error
+                    }
+                    do {
+                        try injector.replaceWord(
+                            backspaceCount: backspaceCount,
+                            text: restoreText
+                        )
+                        textRestored = true
+                    } catch {
+                        finishEarlyAndReplayBuffered()
+                        if previousLanguage != record.originalLanguage, let inputSourceController {
+                            if Thread.isMainThread {
+                                try? inputSourceController.selectLanguage(previousLanguage)
+                            } else {
+                                try? inputSourceController.selectLanguageFromWorker(previousLanguage, isCancelled: { false })
+                            }
+                        }
+                        throw error
+                    }
+                    if !Thread.isMainThread {
+                        _ = inputSourceController?.waitForPendingWorkerSwitch(
+                            timeout: .milliseconds(40),
+                            isCancelled: isCancelled ?? { false }
+                        )
+                    }
                 }
             }
         } catch {

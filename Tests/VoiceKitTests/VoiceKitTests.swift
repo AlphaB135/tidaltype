@@ -2,7 +2,9 @@
 import CryptoKit
 import Foundation
 import LayoutKit
+import LocalAuthentication
 import Network
+import Security
 import Testing
 @testable import VoiceKit
 
@@ -190,6 +192,7 @@ private final class LoopbackGeminiServer: @unchecked Sendable {
     private var _audioFrameCount = 0
     private var _audioStreamEndSeen = false
     private let hangOnSetup: Bool
+    private let silentAfterSetup: Bool
     private let rejectWith1007: Bool
     private let emitAsBinaryDataFrame: Bool
     private let scriptedInterims: [String]
@@ -198,6 +201,7 @@ private final class LoopbackGeminiServer: @unchecked Sendable {
 
     init(
         hangOnSetup: Bool = false,
+        silentAfterSetup: Bool = false,
         rejectWith1007: Bool = false,
         emitAsBinaryDataFrame: Bool = false,
         scriptedInterims: [String] = ["Hello wrld", "Hello world"],
@@ -205,6 +209,7 @@ private final class LoopbackGeminiServer: @unchecked Sendable {
         scriptedLanguageCode: String? = "en"
     ) {
         self.hangOnSetup = hangOnSetup
+        self.silentAfterSetup = silentAfterSetup
         self.rejectWith1007 = rejectWith1007
         self.emitAsBinaryDataFrame = emitAsBinaryDataFrame
         self.scriptedInterims = scriptedInterims
@@ -381,6 +386,7 @@ private final class LoopbackGeminiServer: @unchecked Sendable {
             }
             if (rt["audioStreamEnd"] as? Bool) == true {
                 lock.withLock { _audioStreamEndSeen = true }
+                if silentAfterSetup { return }
                 sendMessage(#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.1s"}}"#, on: conn)
                 for interim in scriptedInterims {
                     if let jsonData = try? JSONSerialization.data(withJSONObject: ["serverContent": ["interimInputTranscription": ["text": interim]]]),
@@ -2804,5 +2810,1943 @@ struct VoiceKitTests {
             expectedPasteboardText: "Hello world , how are you?",
             expectedLiveText: "Hello world. how are you?"
         )
+    }
+
+    @Test("Long-hold resilience: generous WebSocket timeouts, goAway parsing, seamless mid-hold reconnect, and error flush")
+    func longHoldResilienceTimeoutsGoAwayAndMidHoldReconnect() async throws {
+        // 1. Verify transport timeout defaults prevent the 20s idle / 60s hard-kill bug.
+        #expect(URLSessionGeminiLiveTransport.defaultRequestTimeout >= 300)
+        #expect(URLSessionGeminiLiveTransport.defaultResourceTimeout >= 3_600)
+        #expect(URLSessionGeminiLiveTransport.defaultPingInterval > 0)
+        #expect(URLSessionGeminiLiveTransport.defaultPingTimeout > 0)
+        #expect(URLSessionGeminiLiveTransport.defaultPingTimeout <= 15)
+
+        // 2. Verify goAway server event parsing.
+        #expect(
+            GeminiLiveClient.parseServerEvents(from: #"{"goAway":{"timeLeft":"30s"}}"#)
+                == [.goAway(timeLeft: "30s")]
+        )
+        #expect(
+            GeminiLiveClient.parseServerEvents(from: #"{"goAway":{}}"#)
+                == [.goAway(timeLeft: nil)]
+        )
+
+        // Helper transport for multi-connection mid-hold reconnect scenarios.
+        final class PhasedReconnectTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private let payloads: [Result<String, Error>]
+            private let waitForStreamEndAfterSetup: Bool
+            private var setupSent = false
+            private var sawAudio = false
+            private var streamEndSeen = false
+            private var index = 0
+            private var closed = false
+            private var emittedAllPayloads = false
+
+            init(payloads: [Result<String, Error>], waitForStreamEndAfterSetup: Bool = false) {
+                self.payloads = payloads
+                self.waitForStreamEndAfterSetup = waitForStreamEndAfterSetup
+            }
+
+            var didReceiveSetupAndWait: Bool {
+                lock.withLock { setupSent && emittedAllPayloads }
+            }
+
+            var didSendSetup: Bool {
+                lock.withLock { setupSent }
+            }
+
+            func sendText(_ text: String) async throws {
+                let isClosed = lock.withLock { () -> Bool in
+                    if closed { return true }
+                    if text.contains("audio") && text.contains("realtimeInput") {
+                        sawAudio = true
+                    }
+                    if text.contains("audioStreamEnd") {
+                        streamEndSeen = true
+                    }
+                    return false
+                }
+                if isClosed {
+                    throw GeminiLiveError.connectionFailed("closed")
+                }
+            }
+
+            func receiveText() async throws -> String {
+                while true {
+                    let next: Result<String, Error>? = lock.withLock {
+                        if closed { return .failure(CancellationError()) }
+                        if !setupSent {
+                            setupSent = true
+                            return .success(#"{"setupComplete":{}}"#)
+                        }
+                        if waitForStreamEndAfterSetup && !streamEndSeen {
+                            emittedAllPayloads = true
+                            return nil
+                        }
+                        if !waitForStreamEndAfterSetup && !sawAudio {
+                            return nil
+                        }
+                        if index < payloads.count {
+                            let item = payloads[index]
+                            index += 1
+                            return item
+                        }
+                        emittedAllPayloads = true
+                        return nil
+                    }
+                    if let next {
+                        return try next.get()
+                    }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+            }
+
+            func close() async {
+                lock.withLock { closed = true }
+            }
+        }
+
+        final class ConnectionTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            private var states: [VoiceSessionState] = []
+
+            func nextConnectionIndex() -> Int {
+                lock.withLock {
+                    count += 1
+                    return count
+                }
+            }
+
+            var connectionCount: Int { lock.withLock { count } }
+
+            func recordState(_ s: VoiceSessionState) {
+                lock.withLock { states.append(s) }
+            }
+
+            var recordedStates: [VoiceSessionState] { lock.withLock { states } }
+        }
+
+        // 3. Mid-hold goAway triggers proactive seamless reconnect in BOTH pasteboard and live modes.
+        for pasteboardMode in [true, false] {
+            let tracker = ConnectionTracker()
+            let conn2 = PhasedReconnectTransport(
+                payloads: [
+                    .success(#"{"serverContent":{"inputTranscription":{"text":"ต่อช่วงสองได้เลย","languageCode":"th"}}}"#),
+                    .success(#"{"serverContent":{"generationComplete":true}}"#),
+                ],
+                waitForStreamEndAfterSetup: true
+            )
+            let capture = MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x05, count: 3_200)])
+            let spy = SpyVoiceTextInjector()
+            let coord = VoiceTypingCoordinator(
+                keychainStore: MockKeychainStore(initial: "DUMMY_GOAWAY_\(pasteboardMode)"),
+                permissionChecker: MockMicPermissionChecker(),
+                audioCapture: capture,
+                textInjector: spy,
+                transportFactory: { _, _ in
+                    let idx = tracker.nextConnectionIndex()
+                    if idx == 1 {
+                        return PhasedReconnectTransport(
+                            payloads: [
+                                .success(#"{"serverContent":{"inputTranscription":{"text":"ข้อความช่วงแรก","languageCode":"th"}}}"#),
+                                .success(#"{"serverContent":{"generationComplete":true}}"#),
+                                .success(#"{"goAway":{"timeLeft":"10s"}}"#),
+                            ],
+                            waitForStreamEndAfterSetup: false
+                        )
+                    }
+                    return conn2
+                },
+                flushTimeout: .milliseconds(500),
+                diffThrottleInterval: .zero,
+                silenceTailDurationMs: 0
+            )
+            coord.onStateChanged = { tracker.recordState($0) }
+
+            coord.beginPushToTalk(customVocabulary: [], pasteboardFallback: pasteboardMode)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while (!conn2.didReceiveSetupAndWait) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(tracker.connectionCount == 2)
+            #expect(conn2.didSendSetup)
+            await coord.endPushToTalkAndWait()
+
+            #expect(coord.state == .idle)
+            #expect(capture.startCount == 1)
+            #expect(capture.stopCount == 1)
+            #expect(!tracker.recordedStates.contains { if case .error = $0 { return true }; return false })
+            if pasteboardMode {
+                #expect(spy.operations == [.pasteText("ข้อความช่วงแรก ต่อช่วงสองได้เลย")])
+            } else {
+                #expect(spy.renderedText() == "ข้อความช่วงแรก ต่อช่วงสองได้เลย")
+            }
+        }
+
+        // 4. Mid-hold abnormal drop (1006) with in-flight unfinalized interim preserves interim without backspacing.
+        for pasteboardMode in [true, false] {
+            let tracker = ConnectionTracker()
+            let conn2 = PhasedReconnectTransport(
+                payloads: [
+                    .success(#"{"serverContent":{"inputTranscription":{"text":"แล้วต่อจนจบประโยค","languageCode":"th"}}}"#),
+                    .success(#"{"serverContent":{"generationComplete":true}}"#),
+                ],
+                waitForStreamEndAfterSetup: true
+            )
+            let capture = MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x05, count: 3_200)])
+            let spy = SpyVoiceTextInjector()
+            let coord = VoiceTypingCoordinator(
+                keychainStore: MockKeychainStore(initial: "DUMMY_DROP_\(pasteboardMode)"),
+                permissionChecker: MockMicPermissionChecker(),
+                audioCapture: capture,
+                textInjector: spy,
+                transportFactory: { _, _ in
+                    let idx = tracker.nextConnectionIndex()
+                    if idx == 1 {
+                        return PhasedReconnectTransport(
+                            payloads: [
+                                .success(#"{"serverContent":{"interimInputTranscription":{"text":"กำลังพูดอยู่กลางประโยค"}}}"#),
+                                .failure(GeminiLiveError.transportClosed(closeCode: 1006, reason: "mid-hold timeout")),
+                            ],
+                            waitForStreamEndAfterSetup: false
+                        )
+                    }
+                    return conn2
+                },
+                flushTimeout: .milliseconds(500),
+                diffThrottleInterval: .zero,
+                silenceTailDurationMs: 0
+            )
+            coord.onStateChanged = { tracker.recordState($0) }
+
+            coord.beginPushToTalk(customVocabulary: [], pasteboardFallback: pasteboardMode)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while (!conn2.didReceiveSetupAndWait) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(tracker.connectionCount == 2)
+            await coord.endPushToTalkAndWait()
+
+            #expect(coord.state == .idle)
+            #expect(capture.startCount == 1)
+            #expect(capture.stopCount == 1)
+            if pasteboardMode {
+                #expect(spy.operations == [.pasteText("กำลังพูดอยู่กลางประโยค แล้วต่อจนจบประโยค")])
+            } else {
+                #expect(spy.renderedText() == "กำลังพูดอยู่กลางประโยค แล้วต่อจนจบประโยค")
+            }
+        }
+
+        // 5. Unrecoverable offline failure during mid-hold still flushes already-transcribed pasteboard text.
+        let offlineTracker = ConnectionTracker()
+        let offlineSpy = SpyVoiceTextInjector()
+        let offlineCapture = MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x05, count: 3_200)])
+        let offlineCoord = VoiceTypingCoordinator(
+            keychainStore: MockKeychainStore(initial: "DUMMY_OFFLINE_FLUSH"),
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: offlineCapture,
+            textInjector: offlineSpy,
+            transportFactory: { _, _ in
+                let idx = offlineTracker.nextConnectionIndex()
+                if idx == 1 {
+                    return PhasedReconnectTransport(
+                        payloads: [
+                            .success(#"{"serverContent":{"inputTranscription":{"text":"ประโยคที่พูดไปแล้ว","languageCode":"th"}}}"#),
+                            .success(#"{"serverContent":{"generationComplete":true}}"#),
+                            .failure(GeminiLiveError.transportClosed(closeCode: 1006, reason: "network lost")),
+                        ],
+                        waitForStreamEndAfterSetup: false
+                    )
+                }
+                return ScriptedTransport(
+                    responses: [.failure(GeminiLiveError.connectionFailed("offline"))],
+                    waitForStreamEnd: false
+                )
+            },
+            setupTimeout: .milliseconds(150),
+            flushTimeout: .milliseconds(300),
+            silenceTailDurationMs: 0
+        )
+
+        offlineCoord.beginPushToTalk(customVocabulary: [], pasteboardFallback: true)
+        let offlineDeadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < offlineDeadline {
+            if case .error = offlineCoord.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if case .error = offlineCoord.state {
+            // Expected after all reconnect attempts fail.
+        } else {
+            Issue.record("Expected .error when reconnect fails permanently, got \(offlineCoord.state)")
+        }
+        #expect(offlineCapture.stopCount == 1)
+        #expect(offlineSpy.operations == [.pasteText("ประโยคที่พูดไปแล้ว")])
+
+        // 6. Control signals (.goAway) are never evicted even when >200 audio frames flood while send stalls.
+        final class FloodCaptureEngine: AudioCaptureProviding, @unchecked Sendable {
+            private let lock = NSLock()
+            private var handler: (@Sendable (Data) -> Void)?
+            func startCapture(onFrame: @escaping @Sendable (Data) -> Void) throws {
+                lock.withLock { handler = onFrame }
+                onFrame(Data(repeating: 0x05, count: 3_200))
+            }
+            func flood(count: Int) {
+                let h = lock.withLock { handler }
+                for _ in 0..<count {
+                    h?(Data(repeating: 0x06, count: 3_200))
+                }
+            }
+            func stopCapture() -> Data? {
+                lock.withLock { handler = nil }
+                return nil
+            }
+        }
+
+        final class SlowSendGoAwayTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var setupSent = false
+            private var sawAudio = false
+            private var sentGoAway = false
+            private var closed = false
+            private var sentAudioCount = 0
+
+            func sendText(_ text: String) async throws {
+                let isAudio = text.contains("audio") && text.contains("realtimeInput")
+                if isAudio {
+                    let count = lock.withLock { () -> Int in
+                        sawAudio = true
+                        sentAudioCount += 1
+                        return sentAudioCount
+                    }
+                    // Slow down sends slightly so 200+ frames accumulate while goAway is queued.
+                    if count >= 2 {
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
+                }
+                if lock.withLock({ closed }) {
+                    throw GeminiLiveError.connectionFailed("closed")
+                }
+            }
+
+            func receiveText() async throws -> String {
+                while true {
+                    let payload: Result<String, Error>? = lock.withLock {
+                        if closed { return .failure(CancellationError()) }
+                        if !setupSent {
+                            setupSent = true
+                            return .success(#"{"setupComplete":{}}"#)
+                        }
+                        if sawAudio && !sentGoAway {
+                            sentGoAway = true
+                            return .success(#"{"goAway":{"timeLeft":"5s"}}"#)
+                        }
+                        return nil
+                    }
+                    if let payload {
+                        return try payload.get()
+                    }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+            }
+
+            func close() async {
+                lock.withLock { closed = true }
+            }
+        }
+
+        let floodTracker = ConnectionTracker()
+        let floodConn2 = PhasedReconnectTransport(
+            payloads: [
+                .success(#"{"serverContent":{"inputTranscription":{"text":"รอดจากเฟรมล้น","languageCode":"th"}}}"#),
+                .success(#"{"serverContent":{"generationComplete":true}}"#),
+            ],
+            waitForStreamEndAfterSetup: true
+        )
+        let floodCapture = FloodCaptureEngine()
+        let floodSpy = SpyVoiceTextInjector()
+        let floodCoord = VoiceTypingCoordinator(
+            keychainStore: MockKeychainStore(initial: "DUMMY_FLOOD_CONTROL"),
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: floodCapture,
+            textInjector: floodSpy,
+            transportFactory: { _, _ in
+                if floodTracker.nextConnectionIndex() == 1 {
+                    return SlowSendGoAwayTransport()
+                }
+                return floodConn2
+            },
+            flushTimeout: .milliseconds(500),
+            silenceTailDurationMs: 0
+        )
+        floodCoord.beginPushToTalk(customVocabulary: [], pasteboardFallback: true)
+        let floodStartDeadline = ContinuousClock.now + .seconds(2)
+        while floodCoord.state != .listening && ContinuousClock.now < floodStartDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // Flood >200 audio frames (> maxBufferedFrames=120) so a shared evictable queue would drop goAway.
+        floodCapture.flood(count: 220)
+        let floodReconnectDeadline = ContinuousClock.now + .seconds(2)
+        while !floodConn2.didReceiveSetupAndWait && ContinuousClock.now < floodReconnectDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(floodTracker.connectionCount == 2)
+        await floodCoord.endPushToTalkAndWait()
+        #expect(floodCoord.state == .idle)
+        #expect(floodSpy.operations == [.pasteText("รอดจากเฟรมล้น")])
+
+        // 7. Trailing whitespace on already-injected live interim before mid-hold reconnect avoids double spaces.
+        let trailingSpaceTracker = ConnectionTracker()
+        let trailingSpaceConn2 = PhasedReconnectTransport(
+            payloads: [
+                .success(#"{"serverContent":{"inputTranscription":{"text":"next part","languageCode":"en"}}}"#),
+                .success(#"{"serverContent":{"generationComplete":true}}"#),
+            ],
+            waitForStreamEndAfterSetup: true
+        )
+        let trailingSpaceSpy = SpyVoiceTextInjector()
+        let trailingSpaceCoord = VoiceTypingCoordinator(
+            keychainStore: MockKeychainStore(initial: "DUMMY_RECONNECT_TRAILING_WS"),
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x05, count: 3_200)]),
+            textInjector: trailingSpaceSpy,
+            transportFactory: { _, _ in
+                if trailingSpaceTracker.nextConnectionIndex() == 1 {
+                    return PhasedReconnectTransport(
+                        payloads: [
+                            .success(#"{"serverContent":{"interimInputTranscription":{"text":"Hello world "}}}"#),
+                            .failure(GeminiLiveError.transportClosed(closeCode: 1006, reason: "mid-hold drop")),
+                        ],
+                        waitForStreamEndAfterSetup: false
+                    )
+                }
+                return trailingSpaceConn2
+            },
+            flushTimeout: .milliseconds(500),
+            diffThrottleInterval: .zero,
+            silenceTailDurationMs: 0
+        )
+        trailingSpaceCoord.beginPushToTalk(customVocabulary: [], pasteboardFallback: false)
+        let tsDeadline = ContinuousClock.now + .seconds(2)
+        while !trailingSpaceConn2.didReceiveSetupAndWait && ContinuousClock.now < tsDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await trailingSpaceCoord.endPushToTalkAndWait()
+        #expect(trailingSpaceCoord.state == .idle)
+        #expect(trailingSpaceSpy.renderedText() == "Hello world next part")
+
+        // 8. Interim-only Connection 1 -> reconnect -> silent release on Connection 2 completes immediately without flushTimeout stall.
+        for pasteboardMode in [true, false] {
+            let silentTracker = ConnectionTracker()
+            let silentConn2 = PhasedReconnectTransport(
+                payloads: [
+                    .success(#"{"serverContent":{"generationComplete":true}}"#),
+                ],
+                waitForStreamEndAfterSetup: true
+            )
+            let silentSpy = SpyVoiceTextInjector()
+            let silentCoord = VoiceTypingCoordinator(
+                keychainStore: MockKeychainStore(initial: "DUMMY_SILENT_RELEASE_\(pasteboardMode)"),
+                permissionChecker: MockMicPermissionChecker(),
+                audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x05, count: 3_200)]),
+                textInjector: silentSpy,
+                transportFactory: { _, _ in
+                    if silentTracker.nextConnectionIndex() == 1 {
+                        return PhasedReconnectTransport(
+                            payloads: [
+                                .success(#"{"serverContent":{"interimInputTranscription":{"text":"กำลังพูดค้างไว้"}}}"#),
+                                .failure(GeminiLiveError.transportClosed(closeCode: 1006, reason: "mid-hold drop")),
+                            ],
+                            waitForStreamEndAfterSetup: false
+                        )
+                    }
+                    return silentConn2
+                },
+                flushTimeout: .seconds(3),
+                diffThrottleInterval: .zero,
+                silenceTailDurationMs: 0
+            )
+            silentCoord.beginPushToTalk(customVocabulary: [], pasteboardFallback: pasteboardMode)
+            let waitReconnect = ContinuousClock.now + .seconds(2)
+            while !silentConn2.didReceiveSetupAndWait && ContinuousClock.now < waitReconnect {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let releaseStart = ContinuousClock.now
+            await silentCoord.endPushToTalkAndWait()
+            let releaseElapsed = ContinuousClock.now - releaseStart
+            #expect(silentCoord.state == .idle)
+            #expect(releaseElapsed < .seconds(1), "Expected prompt drain without 3s flushTimeout stall, took \(releaseElapsed)")
+            if pasteboardMode {
+                #expect(silentSpy.operations == [.pasteText("กำลังพูดค้างไว้")])
+            } else {
+                #expect(silentSpy.renderedText() == "กำลังพูดค้างไว้")
+            }
+        }
+
+        // 9. Bounded pingTimeout detects silently blackholed WebSocket promptly instead of waiting 300s.
+        final class BlackholePingWebSocketServer: @unchecked Sendable {
+            private let lock = NSLock()
+            private let queue = DispatchQueue(label: "com.tidaltype.voicekit.tests.blackhole")
+            private var listener: NWListener?
+            private var connections: [NWConnection] = []
+            private var port: UInt16 = 0
+            private var stopped = false
+
+            var webSocketURL: URL {
+                let currentPort = lock.withLock { port }
+                return URL(string: "ws://127.0.0.1:\(currentPort)/ws")!
+            }
+
+            func start() async throws {
+                let listener = try NWListener(using: .tcp, on: .any)
+                lock.withLock {
+                    self.stopped = false
+                    self.listener = listener
+                }
+                listener.newConnectionHandler = { [weak self] conn in
+                    guard let self else {
+                        conn.cancel()
+                        return
+                    }
+                    let shouldAccept = self.lock.withLock { () -> Bool in
+                        guard !self.stopped else { return false }
+                        self.connections.append(conn)
+                        return true
+                    }
+                    guard shouldAccept else {
+                        conn.cancel()
+                        return
+                    }
+                    conn.start(queue: self.queue)
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+                        guard let data, let req = String(data: data, encoding: .utf8) else { return }
+                        var secKey = ""
+                        for line in req.components(separatedBy: "\r\n") {
+                            if line.lowercased().hasPrefix("sec-websocket-key:") {
+                                secKey = line.dropFirst("sec-websocket-key:".count).trimmingCharacters(in: .whitespaces)
+                            }
+                        }
+                        let acceptInput = secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                        let digest = Insecure.SHA1.hash(data: Data(acceptInput.utf8))
+                        let acceptValue = Data(digest).base64EncodedString()
+                        let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(acceptValue)\r\n\r\n"
+                        // Complete HTTP upgrade, then intentionally ignore all subsequent Ping/data frames (blackhole).
+                        conn.send(content: Data(response.utf8), completion: .contentProcessed { _ in })
+                    }
+                }
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    final class ReadyOnceBox: @unchecked Sendable {
+                        private let lock = NSLock()
+                        private var done = false
+                        func claim() -> Bool {
+                            lock.withLock {
+                                guard !done else { return false }
+                                done = true
+                                return true
+                            }
+                        }
+                    }
+                    let once = ReadyOnceBox()
+                    listener.stateUpdateHandler = { [weak self] state in
+                        switch state {
+                        case .ready:
+                            if once.claim() {
+                                self?.lock.withLock {
+                                    self?.port = listener.port?.rawValue ?? 0
+                                }
+                                cont.resume()
+                            }
+                        case .failed(let err):
+                            if once.claim() {
+                                cont.resume(throwing: err)
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    listener.start(queue: self.queue)
+                }
+            }
+
+            func stop() {
+                let (activeConnections, activeListener) = lock.withLock { () -> ([NWConnection], NWListener?) in
+                    stopped = true
+                    let conns = connections
+                    connections.removeAll()
+                    let l = listener
+                    listener = nil
+                    return (conns, l)
+                }
+                for c in activeConnections { c.cancel() }
+                activeListener?.cancel()
+            }
+        }
+
+        let blackhole = BlackholePingWebSocketServer()
+        try await blackhole.start()
+        defer { blackhole.stop() }
+
+        let pingTransport = URLSessionGeminiLiveTransport(
+            endpointURL: blackhole.webSocketURL,
+            apiKey: "DUMMY_PING_BLACKHOLE",
+            requestTimeout: 300,
+            resourceTimeout: 3_600,
+            pingInterval: 0.1,
+            pingTimeout: 0.15
+        )
+        let pingStart = ContinuousClock.now
+        do {
+            _ = try await pingTransport.receiveText()
+            Issue.record("Expected transportClosed on blackholed ping timeout")
+        } catch let liveError as GeminiLiveError {
+            if case .transportClosed = liveError {
+                // Expected prompt close via ping timeout.
+            } else {
+                Issue.record("Expected transportClosed, got \(liveError)")
+            }
+        }
+        let pingElapsed = ContinuousClock.now - pingStart
+        await pingTransport.close()
+        #expect(pingElapsed < .seconds(2), "Expected bounded ping timeout (<2s), took \(pingElapsed)")
+    }
+
+    @Test("Audit #1: setupTimeout bounds stalled TCP/HTTP-101 handshake and cancelled sendText/connect throw CancellationError")
+    func setupTimeoutBoundsStalledHandshakeAndCancellation() async throws {
+        final class StalledTCPHandshakeServer: @unchecked Sendable {
+            private let lock = NSLock()
+            private let queue = DispatchQueue(label: "com.tidaltype.voicekit.tests.stalled-handshake")
+            private var listener: NWListener?
+            private var connections: [NWConnection] = []
+            private var port: UInt16 = 0
+            private var stopped = false
+
+            var webSocketURL: URL {
+                let p = lock.withLock { port }
+                return URL(string: "ws://127.0.0.1:\(p)/ws")!
+            }
+
+            func start() async throws {
+                let listener = try NWListener(using: .tcp, on: .any)
+                lock.withLock {
+                    stopped = false
+                    self.listener = listener
+                }
+                listener.newConnectionHandler = { [weak self] conn in
+                    guard let self else {
+                        conn.cancel()
+                        return
+                    }
+                    let accepted = self.lock.withLock { () -> Bool in
+                        guard !self.stopped else { return false }
+                        self.connections.append(conn)
+                        return true
+                    }
+                    guard accepted else {
+                        conn.cancel()
+                        return
+                    }
+                    // Accept TCP socket and intentionally never answer the HTTP 101 upgrade request.
+                    conn.start(queue: self.queue)
+                }
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    final class Once: @unchecked Sendable {
+                        private let lock = NSLock()
+                        private var claimed = false
+                        func claim() -> Bool {
+                            lock.withLock {
+                                guard !claimed else { return false }
+                                claimed = true
+                                return true
+                            }
+                        }
+                    }
+                    let once = Once()
+                    listener.stateUpdateHandler = { [weak self] state in
+                        switch state {
+                        case .ready:
+                            if once.claim() {
+                                self?.lock.withLock {
+                                    self?.port = listener.port?.rawValue ?? 0
+                                }
+                                cont.resume()
+                            }
+                        case .failed(let err):
+                            if once.claim() {
+                                cont.resume(throwing: err)
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    listener.start(queue: self.queue)
+                }
+            }
+
+            func stop() {
+                let (conns, activeListener) = lock.withLock { () -> ([NWConnection], NWListener?) in
+                    stopped = true
+                    let c = connections
+                    connections.removeAll()
+                    let l = listener
+                    listener = nil
+                    return (c, l)
+                }
+                for conn in conns { conn.cancel() }
+                activeListener?.cancel()
+            }
+        }
+
+        let stalled = StalledTCPHandshakeServer()
+        try await stalled.start()
+        defer { stalled.stop() }
+
+        // 1. setupTimeout must abort a stalled TCP/HTTP-101 handshake even with 300s requestTimeout and pingInterval=0.
+        let client = GeminiLiveClient(
+            endpointURL: stalled.webSocketURL,
+            transportFactory: { url, apiKey in
+                URLSessionGeminiLiveTransport(
+                    endpointURL: url,
+                    apiKey: apiKey,
+                    requestTimeout: 300,
+                    resourceTimeout: 3_600,
+                    pingInterval: 0
+                )
+            }
+        )
+        let start = ContinuousClock.now
+        do {
+            try await client.connect(apiKey: "DUMMY_STALLED_HANDSHAKE", setupTimeout: .milliseconds(150))
+            Issue.record("Expected GeminiLiveError.setupTimeout on stalled handshake")
+        } catch let liveError as GeminiLiveError {
+            #expect(liveError == .setupTimeout)
+        }
+        let elapsed = ContinuousClock.now - start
+        #expect(elapsed < .seconds(2), "Expected setupTimeout to bound stalled handshake promptly, took \(elapsed)")
+
+        // 2. Cancelling URLSessionGeminiLiveTransport.sendText during a stalled handshake throws CancellationError.
+        let cancelTransport = URLSessionGeminiLiveTransport(
+            endpointURL: stalled.webSocketURL,
+            apiKey: "DUMMY_CANCEL_SEND",
+            requestTimeout: 300,
+            resourceTimeout: 3_600,
+            pingInterval: 0
+        )
+        let sendTask = Task {
+            try await cancelTransport.sendText(#"{"setup":{}}"#)
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        sendTask.cancel()
+        do {
+            try await sendTask.value
+            Issue.record("Expected CancellationError when sendText is cancelled")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            Issue.record("Expected CancellationError, got \(error)")
+        }
+        await cancelTransport.close()
+
+        // 3. Pre-cancelled connect() checks cancellation before creating a transport.
+        final class FactoryCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            var count: Int { lock.withLock { _count } }
+            func increment() { lock.withLock { _count += 1 } }
+        }
+        let factoryCounter = FactoryCounter()
+        let preCancelledClient = GeminiLiveClient(transportFactory: { _, _ in
+            factoryCounter.increment()
+            return ScriptedTransport(responses: [], waitForStreamEnd: false)
+        })
+        let preCancelTask = Task {
+            try await Task.sleep(for: .milliseconds(30))
+            try await preCancelledClient.connect(apiKey: "DUMMY_PRECANCEL", setupTimeout: .seconds(5))
+        }
+        preCancelTask.cancel()
+        do {
+            try await preCancelTask.value
+            Issue.record("Expected CancellationError on pre-cancelled connect")
+        } catch is CancellationError {
+            // Expected
+        }
+        #expect(factoryCounter.count == 0)
+
+        // 4. Cancelling connect() while awaiting setupComplete throws CancellationError (not .setupRejected).
+        let hangingServer = LoopbackGeminiServer(hangOnSetup: true)
+        try await hangingServer.start()
+        defer { hangingServer.stop() }
+        let cancelConnectClient = GeminiLiveClient(endpointURL: hangingServer.webSocketURL)
+        let connectTask = Task {
+            try await cancelConnectClient.connect(apiKey: "DUMMY_CANCEL_CONNECT", setupTimeout: .seconds(5))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        connectTask.cancel()
+        do {
+            try await connectTask.value
+            Issue.record("Expected CancellationError when connect() is cancelled")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            Issue.record("Expected CancellationError (not setupRejected), got \(error)")
+        }
+        await cancelConnectClient.close()
+    }
+
+    @Test("Audit #2: Cancelled URLSessionGeminiLiveTransport.receiveText throws CancellationError and silent PTT returns .idle")
+    func cancelledReceiveTextThrowsCancellationErrorAndSilentPTTReturnsIdle() async throws {
+        // 1. Direct URLSessionGeminiLiveTransport.receiveText() cancellation throws CancellationError (not .transportClosed).
+        let server = LoopbackGeminiServer(silentAfterSetup: true)
+        try await server.start()
+        defer { server.stop() }
+
+        let transport = URLSessionGeminiLiveTransport(
+            endpointURL: server.webSocketURL,
+            apiKey: "DUMMY_CANCEL_RECV",
+            requestTimeout: 300,
+            resourceTimeout: 3_600,
+            pingInterval: 0
+        )
+        let setupJSON = try GeminiLiveClient.buildSetupPayload()
+        try await transport.sendText(setupJSON)
+        let setupReply = try await transport.receiveText()
+        #expect(GeminiLiveClient.parseServerEvents(from: setupReply).contains(.setupComplete))
+
+        let recvTask = Task {
+            try await transport.receiveText()
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        recvTask.cancel()
+        do {
+            _ = try await recvTask.value
+            Issue.record("Expected CancellationError from cancelled receiveText()")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            Issue.record("Expected CancellationError, got \(error)")
+        }
+        await transport.close()
+
+        // 2. Real URLSessionGeminiLiveTransport silent PTT hold hitting flushTimeout transitions cleanly to .idle.
+        let silentSpy = SpyVoiceTextInjector()
+        let realCoordinator = VoiceTypingCoordinator(
+            keychainStore: MockKeychainStore(initial: "DUMMY_SILENT_REAL_KEY"),
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x01, count: 3_200)]),
+            textInjector: silentSpy,
+            endpointURL: server.webSocketURL,
+            flushTimeout: .milliseconds(120),
+            diffThrottleInterval: .zero,
+            silenceTailDurationMs: 0
+        )
+        realCoordinator.beginPushToTalk(customVocabulary: [], pasteboardFallback: false)
+        let listenDeadline = ContinuousClock.now + .seconds(2)
+        while realCoordinator.state != .listening && ContinuousClock.now < listenDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(realCoordinator.state == .listening)
+        await realCoordinator.endPushToTalkAndWait()
+        #expect(realCoordinator.state == .idle)
+        #expect(silentSpy.operations.isEmpty)
+
+        // 3. Even if a transport ignores Task.isCancelled and throws .transportClosed on close(),
+        //    the explicit flushTimeout flag keeps silent PTT holds transitioning to .idle.
+        final class CloseThrowsTransportClosedTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var sentSetup = false
+            private var closed = false
+            private var receiveCont: CheckedContinuation<String, Error>?
+
+            func sendText(_ text: String) async throws {}
+
+            func receiveText() async throws -> String {
+                let first = lock.withLock { () -> Bool in
+                    if !sentSetup {
+                        sentSetup = true
+                        return true
+                    }
+                    return false
+                }
+                if first {
+                    return #"{"setupComplete":{}}"#
+                }
+                return try await withCheckedThrowingContinuation { cont in
+                    let alreadyClosed = lock.withLock { () -> Bool in
+                        if closed { return true }
+                        receiveCont = cont
+                        return false
+                    }
+                    if alreadyClosed {
+                        cont.resume(throwing: GeminiLiveError.transportClosed(closeCode: 1000, reason: "normal closure"))
+                    }
+                }
+            }
+
+            func close() async {
+                let cont = lock.withLock { () -> CheckedContinuation<String, Error>? in
+                    closed = true
+                    let pending = receiveCont
+                    receiveCont = nil
+                    return pending
+                }
+                cont?.resume(throwing: GeminiLiveError.transportClosed(closeCode: 1000, reason: "normal closure"))
+            }
+        }
+
+        let mockSilentSpy = SpyVoiceTextInjector()
+        let mockCoordinator = VoiceTypingCoordinator(
+            keychainStore: MockKeychainStore(initial: "DUMMY_SILENT_MOCK_KEY"),
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x02, count: 3_200)]),
+            textInjector: mockSilentSpy,
+            transportFactory: { _, _ in CloseThrowsTransportClosedTransport() },
+            flushTimeout: .milliseconds(80),
+            diffThrottleInterval: .zero,
+            silenceTailDurationMs: 0
+        )
+        mockCoordinator.beginPushToTalk(customVocabulary: [], pasteboardFallback: true)
+        let mockDeadline = ContinuousClock.now + .seconds(2)
+        while mockCoordinator.state != .listening && ContinuousClock.now < mockDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await mockCoordinator.endPushToTalkAndWait()
+        #expect(mockCoordinator.state == .idle)
+        #expect(mockSilentSpy.operations.isEmpty)
+    }
+
+    @Test("Audit #3: VAD ACTIVITY_END before inputTranscription does not drop final utterance after prior utterance or reconnect")
+    func activityEndBeforeInputTranscriptionDoesNotDropFinalUtterance() async throws {
+        final class PostStreamEndQueueTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var preEnd: [Result<String, Error>]
+            private var postEnd: [Result<String, Error>]
+            private var streamEndSeen = false
+            private var waitCont: CheckedContinuation<Void, Error>?
+            private var closed = false
+            private(set) var preEndDrained = false
+
+            init(preEnd: [Result<String, Error>], postEnd: [Result<String, Error>]) {
+                self.preEnd = preEnd
+                self.postEnd = postEnd
+            }
+
+            var isPreEndDrained: Bool { lock.withLock { preEndDrained } }
+
+            func sendText(_ text: String) async throws {
+                if text.contains("audioStreamEnd") {
+                    let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                        streamEndSeen = true
+                        let c = waitCont
+                        waitCont = nil
+                        return c
+                    }
+                    cont?.resume()
+                }
+            }
+
+            func receiveText() async throws -> String {
+                if let next = lock.withLock({ () -> Result<String, Error>? in
+                    if !preEnd.isEmpty {
+                        return preEnd.removeFirst()
+                    }
+                    preEndDrained = true
+                    return nil
+                }) {
+                    return try next.get()
+                }
+
+                let needWait = lock.withLock { !streamEndSeen && !closed }
+                if needWait {
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                            let immediate: Error? = lock.withLock {
+                                if closed { return CancellationError() }
+                                if streamEndSeen { return nil }
+                                waitCont = cont
+                                return nil
+                            }
+                            if let immediate {
+                                cont.resume(throwing: immediate)
+                            } else if lock.withLock({ streamEndSeen && waitCont == nil }) {
+                                cont.resume()
+                            }
+                        }
+                    } onCancel: {
+                        let c = self.lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                            let pending = self.waitCont
+                            self.waitCont = nil
+                            return pending
+                        }
+                        c?.resume(throwing: CancellationError())
+                    }
+                }
+
+                if let next = lock.withLock({ () -> Result<String, Error>? in
+                    guard !postEnd.isEmpty else { return nil }
+                    return postEnd.removeFirst()
+                }) {
+                    return try next.get()
+                }
+                throw CancellationError()
+            }
+
+            func close() async {
+                let c = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                    closed = true
+                    let pending = waitCont
+                    waitCont = nil
+                    return pending
+                }
+                c?.resume(throwing: CancellationError())
+            }
+        }
+
+        // Case A: Utterance 1 completes (including trailing generationComplete), then Utterance 2 receives
+        // ACTIVITY_START -> ACTIVITY_END BEFORE inputTranscription after audioStreamEnd.
+        for pasteboardMode in [true, false] {
+            let transport = PostStreamEndQueueTransport(
+                preEnd: [
+                    .success(#"{"setupComplete":{}}"#),
+                    .success(#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.1s"}}"#),
+                    .success(#"{"serverContent":{"inputTranscription":{"text":"First sentence.","languageCode":"en"}}}"#),
+                    .success(#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"0.9s"}}"#),
+                    .success(#"{"serverContent":{"generationComplete":true}}"#),
+                ],
+                postEnd: [
+                    .success(#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"1.2s"}}"#),
+                    .success(#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"1.8s"}}"#),
+                    .success(#"{"serverContent":{"inputTranscription":{"text":"Second sentence.","languageCode":"en"}}}"#),
+                    .success(#"{"serverContent":{"generationComplete":true}}"#),
+                ]
+            )
+            let spy = SpyVoiceTextInjector()
+            let coord = VoiceTypingCoordinator(
+                keychainStore: MockKeychainStore(initial: "DUMMY_VAD_A_\(pasteboardMode)"),
+                permissionChecker: MockMicPermissionChecker(),
+                audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x03, count: 3_200)]),
+                textInjector: spy,
+                transportFactory: { _, _ in transport },
+                flushTimeout: .milliseconds(500),
+                diffThrottleInterval: .zero,
+                silenceTailDurationMs: 0
+            )
+            coord.beginPushToTalk(customVocabulary: [], pasteboardFallback: pasteboardMode)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !transport.isPreEndDrained && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            await coord.endPushToTalkAndWait()
+            #expect(coord.state == .idle)
+            if pasteboardMode {
+                #expect(spy.operations == [.pasteText("First sentence. Second sentence.")])
+            } else {
+                #expect(spy.renderedText() == "First sentence. Second sentence.")
+            }
+        }
+
+        // Case B: Mid-hold reconnect commits Utterance 1; on Connection 2, ACTIVITY_END arrives WITHOUT ACTIVITY_START
+        // and BEFORE inputTranscription("Part two.") -> must NOT drop "Part two.".
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func next() -> Int { lock.withLock { n += 1; return n } }
+        }
+        for pasteboardMode in [true, false] {
+            let connCounter = Counter()
+            let conn2 = PostStreamEndQueueTransport(
+                preEnd: [
+                    .success(#"{"setupComplete":{}}"#),
+                ],
+                postEnd: [
+                    .success(#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"0.5s"}}"#),
+                    .success(#"{"serverContent":{"inputTranscription":{"text":"Part two.","languageCode":"en"}}}"#),
+                    .success(#"{"serverContent":{"generationComplete":true}}"#),
+                ]
+            )
+            let spy = SpyVoiceTextInjector()
+            let coord = VoiceTypingCoordinator(
+                keychainStore: MockKeychainStore(initial: "DUMMY_VAD_B_\(pasteboardMode)"),
+                permissionChecker: MockMicPermissionChecker(),
+                audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x04, count: 3_200)]),
+                textInjector: spy,
+                transportFactory: { _, _ in
+                    if connCounter.next() == 1 {
+                        return PostStreamEndQueueTransport(
+                            preEnd: [
+                                .success(#"{"setupComplete":{}}"#),
+                                .success(#"{"serverContent":{"interimInputTranscription":{"text":"Part one."}}}"#),
+                                .failure(GeminiLiveError.transportClosed(closeCode: 1006, reason: "mid-hold drop")),
+                            ],
+                            postEnd: []
+                        )
+                    }
+                    return conn2
+                },
+                flushTimeout: .milliseconds(500),
+                diffThrottleInterval: .zero,
+                silenceTailDurationMs: 0
+            )
+            coord.beginPushToTalk(customVocabulary: [], pasteboardFallback: pasteboardMode)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !conn2.isPreEndDrained && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            await coord.endPushToTalkAndWait()
+            #expect(coord.state == .idle)
+            if pasteboardMode {
+                #expect(spy.operations == [.pasteText("Part one. Part two.")])
+            } else {
+                #expect(spy.renderedText() == "Part one. Part two.")
+            }
+        }
+    }
+
+    @Test("Audit #4: AVAudioCaptureEngine recovers from AVAudioEngineConfigurationChange and surfaces unrecoverable errors")
+    func audioCaptureEngineConfigurationChangeRecoveryAndErrorSurfacing() async throws {
+        final class MockAudioEngineDriver: AudioEngineDriver, @unchecked Sendable {
+            private let lock = NSLock()
+            private let token = NSObject()
+            private var currentFormat: AVAudioFormat
+            private var startError: Error?
+            private var tapBlock: (@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)?
+            private var _installTapCount = 0
+            private var _removeTapCount = 0
+            private var _startCount = 0
+            private var _stopCount = 0
+            private var _lastInstalledSampleRate: Double = 0
+
+            init(format: AVAudioFormat) {
+                self.currentFormat = format
+            }
+
+            var notificationObject: AnyObject { token }
+            var installTapCount: Int { lock.withLock { _installTapCount } }
+            var removeTapCount: Int { lock.withLock { _removeTapCount } }
+            var startCount: Int { lock.withLock { _startCount } }
+            var stopCount: Int { lock.withLock { _stopCount } }
+            var lastInstalledSampleRate: Double { lock.withLock { _lastInstalledSampleRate } }
+
+            func setFormat(_ format: AVAudioFormat) {
+                lock.withLock { currentFormat = format }
+            }
+
+            func setStartError(_ error: Error?) {
+                lock.withLock { startError = error }
+            }
+
+            func inputOutputFormat() -> AVAudioFormat {
+                lock.withLock { currentFormat }
+            }
+
+            func installInputTap(
+                bufferSize: AVAudioFrameCount,
+                format: AVAudioFormat,
+                block: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void
+            ) {
+                lock.withLock {
+                    _installTapCount += 1
+                    _lastInstalledSampleRate = format.sampleRate
+                    tapBlock = block
+                }
+            }
+
+            func removeInputTap() {
+                lock.withLock {
+                    _removeTapCount += 1
+                    tapBlock = nil
+                }
+            }
+
+            func prepare() {}
+
+            func start() throws {
+                let err = lock.withLock { () -> Error? in
+                    _startCount += 1
+                    return startError
+                }
+                if let err {
+                    throw err
+                }
+            }
+
+            func stop() {
+                lock.withLock { _stopCount += 1 }
+            }
+
+            func emitSineBuffer(durationSeconds: Double = 0.25) throws {
+                let (format, cb) = lock.withLock { (currentFormat, tapBlock) }
+                guard let cb else { return }
+                let frameCount = AVAudioFrameCount(format.sampleRate * durationSeconds)
+                let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+                buffer.frameLength = frameCount
+                if let channel = buffer.floatChannelData?[0] {
+                    for i in 0..<Int(frameCount) {
+                        channel[i] = sinf(2.0 * Float.pi * 440.0 * Float(i) / Float(format.sampleRate)) * 0.25
+                    }
+                }
+                cb(buffer, AVAudioTime(sampleTime: 0, atRate: format.sampleRate))
+            }
+        }
+
+        final class FrameCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _frames: [Data] = []
+            private var _errors: [AudioCaptureError] = []
+            var frames: [Data] { lock.withLock { _frames } }
+            var errors: [AudioCaptureError] { lock.withLock { _errors } }
+            func append(_ d: Data) { lock.withLock { _frames.append(d) } }
+            func appendError(_ e: AudioCaptureError) { lock.withLock { _errors.append(e) } }
+        }
+
+        // 1. Seamless route change (48 kHz -> 44.1 kHz): removes old tap, rebuilds converter, restarts, keeps emitting frames.
+        let center = NotificationCenter()
+        let format48k = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false))
+        let format44k = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44_100, channels: 1, interleaved: false))
+        let driver = MockAudioEngineDriver(format: format48k)
+        let engine = AVAudioCaptureEngine(notificationCenter: center, driverFactory: { driver })
+        let collector = FrameCollector()
+
+        try engine.startCapture(
+            onFrame: { collector.append($0) },
+            onError: { collector.appendError($0) }
+        )
+        #expect(driver.startCount == 1)
+        #expect(driver.installTapCount == 1)
+        #expect(driver.lastInstalledSampleRate == 48_000)
+
+        try driver.emitSineBuffer()
+        try driver.emitSineBuffer()
+        let framesBeforeChange = collector.frames.count
+        #expect(framesBeforeChange >= 1)
+
+        // Simulate macOS route change to 44.1 kHz device.
+        driver.setFormat(format44k)
+        center.post(name: .AVAudioEngineConfigurationChange, object: driver.notificationObject)
+
+        let restartDeadline = ContinuousClock.now + .seconds(2)
+        while driver.startCount < 2 && ContinuousClock.now < restartDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(driver.startCount == 2)
+        #expect(driver.removeTapCount >= 1)
+        #expect(driver.installTapCount == 2)
+        #expect(driver.lastInstalledSampleRate == 44_100)
+        #expect(collector.errors.isEmpty)
+
+        try driver.emitSineBuffer()
+        try driver.emitSineBuffer()
+        #expect(collector.frames.count > framesBeforeChange)
+
+        // After stopCapture(), observer must be removed so further configuration changes do not restart engine.
+        _ = engine.stopCapture()
+        let startsAfterStop = driver.startCount
+        center.post(name: .AVAudioEngineConfigurationChange, object: driver.notificationObject)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(driver.startCount == startsAfterStop)
+
+        // 1b. Configuration change to invalid 0 Hz / 0 channel format surfaces .invalidInputFormat and removes observer.
+        let invalidCenter = NotificationCenter()
+        let invalidDriver = MockAudioEngineDriver(format: format48k)
+        let invalidEngine = AVAudioCaptureEngine(notificationCenter: invalidCenter, driverFactory: { invalidDriver })
+        let invalidCollector = FrameCollector()
+        try invalidEngine.startCapture(
+            onFrame: { invalidCollector.append($0) },
+            onError: { invalidCollector.appendError($0) }
+        )
+        let zeroFormat = AVAudioFormat(standardFormatWithSampleRate: 0, channels: 0) ?? AVAudioFormat()
+        invalidDriver.setFormat(zeroFormat)
+        invalidCenter.post(name: .AVAudioEngineConfigurationChange, object: invalidDriver.notificationObject)
+        let invalidDeadline = ContinuousClock.now + .seconds(2)
+        while invalidCollector.errors.isEmpty && ContinuousClock.now < invalidDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(invalidCollector.errors == [.invalidInputFormat])
+        _ = invalidEngine.stopCapture()
+
+        // 2. Unrecoverable configuration change during active PTT transitions VoiceTypingCoordinator to .error
+        //    and flushes already-received transcript instead of silently staying in .listening.
+        let failCenter = NotificationCenter()
+        let failDriver = MockAudioEngineDriver(format: format48k)
+        let failEngine = AVAudioCaptureEngine(notificationCenter: failCenter, driverFactory: { failDriver })
+
+        final class HoldOpenInterimTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var queue: [String] = [
+                #"{"setupComplete":{}}"#,
+                #"{"serverContent":{"interimInputTranscription":{"text":"Before device unplug"}}}"#,
+            ]
+            private var closed = false
+            private var waitCont: CheckedContinuation<String, Error>?
+            private var _interimDelivered = false
+
+            var interimDelivered: Bool { lock.withLock { _interimDelivered } }
+
+            func sendText(_ text: String) async throws {}
+
+            func receiveText() async throws -> String {
+                if let next = lock.withLock({ () -> String? in
+                    guard !queue.isEmpty else { return nil }
+                    let item = queue.removeFirst()
+                    if queue.isEmpty { _interimDelivered = true }
+                    return item
+                }) {
+                    return next
+                }
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        let alreadyClosed = lock.withLock { () -> Bool in
+                            if closed { return true }
+                            waitCont = cont
+                            return false
+                        }
+                        if alreadyClosed {
+                            cont.resume(throwing: CancellationError())
+                        }
+                    }
+                } onCancel: {
+                    let c = self.lock.withLock { () -> CheckedContinuation<String, Error>? in
+                        let p = self.waitCont
+                        self.waitCont = nil
+                        return p
+                    }
+                    c?.resume(throwing: CancellationError())
+                }
+            }
+
+            func close() async {
+                let c = lock.withLock { () -> CheckedContinuation<String, Error>? in
+                    closed = true
+                    let p = waitCont
+                    waitCont = nil
+                    return p
+                }
+                c?.resume(throwing: CancellationError())
+            }
+        }
+
+        let failTransport = HoldOpenInterimTransport()
+        let failSpy = SpyVoiceTextInjector()
+        let failCoordinator = VoiceTypingCoordinator(
+            keychainStore: MockKeychainStore(initial: "DUMMY_AUDIO_RECONFIG_FAIL"),
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: failEngine,
+            textInjector: failSpy,
+            transportFactory: { _, _ in failTransport },
+            flushTimeout: .milliseconds(300),
+            diffThrottleInterval: .zero,
+            silenceTailDurationMs: 0
+        )
+
+        failCoordinator.beginPushToTalk(customVocabulary: [], pasteboardFallback: true)
+        let readyDeadline = ContinuousClock.now + .seconds(2)
+        while (!failTransport.interimDelivered || failCoordinator.state != .listening) && ContinuousClock.now < readyDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(failCoordinator.state == .listening)
+
+        failDriver.setStartError(NSError(domain: "com.tidaltype.test", code: -10875, userInfo: [NSLocalizedDescriptionKey: "No audio input device"]))
+        failCenter.post(name: .AVAudioEngineConfigurationChange, object: failDriver.notificationObject)
+
+        let errorDeadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < errorDeadline {
+            if case .error = failCoordinator.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if case .error(let msg) = failCoordinator.state {
+            #expect(msg.contains("engineStartFailed"))
+        } else {
+            Issue.record("Expected .error after unrecoverable AVAudioEngineConfigurationChange, got \(failCoordinator.state)")
+        }
+        #expect(failSpy.operations == [.pasteText("Before device unplug")])
+    }
+
+    @Test("Audit #5: Throttled empty/retracted live interim before mid-hold reconnect backspaces stale text cleanly")
+    func throttledRetractedLiveInterimBeforeReconnectErasesStaleText() async throws {
+        final class ConnIndex: @unchecked Sendable {
+            private let lock = NSLock()
+            private var idx = 0
+            func next() -> Int { lock.withLock { idx += 1; return idx } }
+        }
+
+        final class ReconnectPhaseTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var payloads: [Result<String, Error>]
+            private let waitForStreamEnd: Bool
+            private var setupSent = false
+            private var streamEndSeen = false
+            private var waitCont: CheckedContinuation<Void, Error>?
+            private var closed = false
+            private var _setupCompleteAndWaiting = false
+
+            init(payloads: [Result<String, Error>], waitForStreamEnd: Bool) {
+                self.payloads = payloads
+                self.waitForStreamEnd = waitForStreamEnd
+            }
+
+            var isWaitingAfterSetup: Bool { lock.withLock { _setupCompleteAndWaiting } }
+
+            func sendText(_ text: String) async throws {
+                if text.contains("audioStreamEnd") {
+                    let c = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                        streamEndSeen = true
+                        let pending = waitCont
+                        waitCont = nil
+                        return pending
+                    }
+                    c?.resume()
+                }
+            }
+
+            func receiveText() async throws -> String {
+                let shouldSendSetup = lock.withLock { () -> Bool in
+                    if !setupSent {
+                        setupSent = true
+                        return true
+                    }
+                    return false
+                }
+                if shouldSendSetup {
+                    return #"{"setupComplete":{}}"#
+                }
+                if waitForStreamEnd {
+                    let needWait = lock.withLock { () -> Bool in
+                        _setupCompleteAndWaiting = true
+                        return !streamEndSeen && !closed
+                    }
+                    if needWait {
+                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                            let done = lock.withLock { () -> Bool in
+                                if closed || streamEndSeen { return true }
+                                waitCont = cont
+                                return false
+                            }
+                            if done {
+                                if lock.withLock({ closed }) {
+                                    cont.resume(throwing: CancellationError())
+                                } else {
+                                    cont.resume()
+                                }
+                            }
+                        }
+                    }
+                }
+                let next = lock.withLock { () -> Result<String, Error>? in
+                    guard !payloads.isEmpty else { return nil }
+                    return payloads.removeFirst()
+                }
+                guard let next else { throw CancellationError() }
+                return try next.get()
+            }
+
+            func close() async {
+                let c = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                    closed = true
+                    let p = waitCont
+                    waitCont = nil
+                    return p
+                }
+                c?.resume(throwing: CancellationError())
+            }
+        }
+
+        // Test both whitespace-only retraction ("   ") and cumulative-echo retraction ("First.") within the throttle window.
+        for retractionPayload in [
+            #"{"serverContent":{"interimInputTranscription":{"text":"   "}}}"#,
+            #"{"serverContent":{"interimInputTranscription":{"text":"First."}}}"#,
+        ] {
+            let connIndex = ConnIndex()
+            let conn2 = ReconnectPhaseTransport(
+                payloads: [
+                    .success(#"{"serverContent":{"inputTranscription":{"text":"Third.","languageCode":"en"}}}"#),
+                    .success(#"{"serverContent":{"generationComplete":true}}"#),
+                ],
+                waitForStreamEnd: true
+            )
+            let spy = SpyVoiceTextInjector()
+            let coord = VoiceTypingCoordinator(
+                keychainStore: MockKeychainStore(initial: "DUMMY_RETRACT_RECONNECT"),
+                permissionChecker: MockMicPermissionChecker(),
+                audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x05, count: 3_200)]),
+                textInjector: spy,
+                transportFactory: { _, _ in
+                    if connIndex.next() == 1 {
+                        return ReconnectPhaseTransport(
+                            payloads: [
+                                .success(#"{"serverContent":{"inputTranscription":{"text":"First.","languageCode":"en"}}}"#),
+                                .success(#"{"serverContent":{"generationComplete":true}}"#),
+                                // First interim after throttle window is injected live (" Second"),
+                                // then immediately retracted within the 5s throttle window -> pendingUninjectedInterim == "".
+                                .success(#"{"serverContent":{"interimInputTranscription":{"text":"Second"}}}"#),
+                                .success(retractionPayload),
+                                .failure(GeminiLiveError.transportClosed(closeCode: 1006, reason: "mid-hold drop")),
+                            ],
+                            waitForStreamEnd: false
+                        )
+                    }
+                    return conn2
+                },
+                flushTimeout: .milliseconds(500),
+                diffThrottleInterval: .seconds(5),
+                silenceTailDurationMs: 0
+            )
+            coord.beginPushToTalk(customVocabulary: [], pasteboardFallback: false)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !conn2.isWaitingAfterSetup && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            await coord.endPushToTalkAndWait()
+            #expect(coord.state == .idle)
+            #expect(spy.renderedText() == "First. Third.")
+        }
+    }
+
+    @Test("Audit #6: Error-path drains activeReceiveTask completely before flushFinalOutputIfNeeded runs")
+    func errorPathDrainsActiveReceiveTaskBeforeFlush() async throws {
+        final class OverlapDetectingInjector: TextInjecting, @unchecked Sendable {
+            private let lock = NSLock()
+            private var inFlight = 0
+            private var _maxConcurrent = 0
+            private var _pasted: [String] = []
+            private var _typeDiffCount = 0
+            private let enteredTypeDiff = DispatchSemaphore(value: 0)
+            private let releaseTypeDiff = DispatchSemaphore(value: 0)
+            private let blockFirstTypeDiff: Bool
+
+            init(blockFirstTypeDiff: Bool) {
+                self.blockFirstTypeDiff = blockFirstTypeDiff
+            }
+
+            var maxConcurrent: Int { lock.withLock { _maxConcurrent } }
+            var pasted: [String] { lock.withLock { _pasted } }
+
+            func waitForTypeDiffEntry(timeout: DispatchTimeInterval = .seconds(2)) -> Bool {
+                enteredTypeDiff.wait(timeout: .now() + timeout) == .success
+            }
+
+            func allowTypeDiffToFinish() {
+                releaseTypeDiff.signal()
+            }
+
+            func replaceWord(backspaceCount: Int, text: String) throws {}
+
+            func typeDiff(backspaceCount: Int, appendText: String) throws {
+                let shouldBlock = lock.withLock { () -> Bool in
+                    inFlight += 1
+                    _maxConcurrent = max(_maxConcurrent, inFlight)
+                    _typeDiffCount += 1
+                    return blockFirstTypeDiff && _typeDiffCount == 1
+                }
+                defer {
+                    lock.withLock { inFlight -= 1 }
+                }
+                if shouldBlock {
+                    enteredTypeDiff.signal()
+                    _ = releaseTypeDiff.wait(timeout: .now() + .seconds(2))
+                }
+            }
+
+            func pasteText(_ text: String) throws {
+                lock.withLock {
+                    inFlight += 1
+                    _maxConcurrent = max(_maxConcurrent, inFlight)
+                    _pasted.append(text)
+                }
+                lock.withLock { inFlight -= 1 }
+            }
+        }
+
+        final class FailOnStreamEndTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var responses: [String]
+            private var closed = false
+            private var waitCont: CheckedContinuation<String, Error>?
+
+            init(responses: [String]) {
+                self.responses = responses
+            }
+
+            func sendText(_ text: String) async throws {
+                if text.contains("audioStreamEnd") {
+                    throw GeminiLiveError.connectionFailed("broken pipe on streamEnd")
+                }
+            }
+
+            func receiveText() async throws -> String {
+                if let next = lock.withLock({ () -> String? in
+                    guard !responses.isEmpty else { return nil }
+                    return responses.removeFirst()
+                }) {
+                    return next
+                }
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        let isClosed = lock.withLock { () -> Bool in
+                            if closed { return true }
+                            waitCont = cont
+                            return false
+                        }
+                        if isClosed {
+                            cont.resume(throwing: CancellationError())
+                        }
+                    }
+                } onCancel: {
+                    let c = self.lock.withLock { () -> CheckedContinuation<String, Error>? in
+                        let p = self.waitCont
+                        self.waitCont = nil
+                        return p
+                    }
+                    c?.resume(throwing: CancellationError())
+                }
+            }
+
+            func close() async {
+                let c = lock.withLock { () -> CheckedContinuation<String, Error>? in
+                    closed = true
+                    let p = waitCont
+                    waitCont = nil
+                    return p
+                }
+                c?.resume(throwing: CancellationError())
+            }
+        }
+
+        // Live mode: activeReceiveTask is inside textInjector.typeDiff when sendAudioStreamEnd fails;
+        // error-path flushFinalOutputIfNeeded() must wait for activeReceiveTask to exit before injecting (zero overlap).
+        let injector = OverlapDetectingInjector(blockFirstTypeDiff: true)
+        let transport = FailOnStreamEndTransport(responses: [
+            #"{"setupComplete":{}}"#,
+            #"{"serverContent":{"interimInputTranscription":{"text":"In flight"}}}"#,
+            #"{"serverContent":{"interimInputTranscription":{"text":"In flight updated"}}}"#,
+        ])
+        let coord = VoiceTypingCoordinator(
+            keychainStore: MockKeychainStore(initial: "DUMMY_ERR_DRAIN"),
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x06, count: 3_200)]),
+            textInjector: injector,
+            transportFactory: { _, _ in transport },
+            flushTimeout: .milliseconds(300),
+            diffThrottleInterval: .seconds(5),
+            silenceTailDurationMs: 0
+        )
+
+        coord.beginPushToTalk(customVocabulary: [], pasteboardFallback: false)
+        #expect(injector.waitForTypeDiffEntry())
+
+        // Trigger endPushToTalk -> sendAudioStreamEnd throws while activeReceiveTask is still blocked inside typeDiff!
+        let endTask = Task {
+            await coord.endPushToTalkAndWait()
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        // Coordinator must NOT have reached .error while activeReceiveTask is still inside typeDiff.
+        if case .error = coord.state {
+            Issue.record("Coordinator entered .error before activeReceiveTask finished draining")
+        }
+        injector.allowTypeDiffToFinish()
+        await endTask.value
+
+        #expect(injector.maxConcurrent == 1, "Expected serialized textInjector calls with zero race, got \(injector.maxConcurrent)")
+        if case .error(let msg) = coord.state {
+            #expect(msg.contains("broken pipe"))
+        } else {
+            Issue.record("Expected .error after sendAudioStreamEnd failure, got \(coord.state)")
+        }
+    }
+
+    @Test("Audit #7: KeychainStore.saveAPIKey uses non-interactive update fallback and beginPushToTalk never blocks caller on readAPIKey")
+    func keychainSaveNonInteractiveFallbackAndNonBlockingBeginPushToTalk() async throws {
+        // 1. KeychainStore.saveAPIKey passes LAContext(interactionNotAllowed = true) to SecItemUpdate
+        //    and falls back to delete + add on errSecInteractionNotAllowed / errSecAuthFailed.
+        final class MockKeychainBackend: KeychainBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private let updateStatuses: [OSStatus]
+            private var updateIndex = 0
+            private var _calls: [String] = []
+            private var _updateSawNonInteractiveLAContext = false
+
+            init(updateStatuses: [OSStatus]) {
+                self.updateStatuses = updateStatuses
+            }
+
+            var calls: [String] { lock.withLock { _calls } }
+            var updateSawNonInteractiveLAContext: Bool { lock.withLock { _updateSawNonInteractiveLAContext } }
+
+            func copyMatching(_ query: [String: Any]) -> (OSStatus, Any?) {
+                lock.withLock { _calls.append("copyMatching") }
+                return (errSecItemNotFound, nil)
+            }
+
+            func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+                lock.withLock {
+                    _calls.append("update")
+                    if let ctx = query[kSecUseAuthenticationContext as String] as? LAContext,
+                       ctx.interactionNotAllowed {
+                        _updateSawNonInteractiveLAContext = true
+                    }
+                    let idx = min(updateIndex, updateStatuses.count - 1)
+                    updateIndex += 1
+                    return updateStatuses[idx]
+                }
+            }
+
+            func add(_ query: [String: Any]) -> OSStatus {
+                lock.withLock { _calls.append("add") }
+                return errSecSuccess
+            }
+
+            func delete(_ query: [String: Any]) -> OSStatus {
+                lock.withLock { _calls.append("delete") }
+                return errSecSuccess
+            }
+        }
+
+        for blockedStatus in [errSecInteractionNotAllowed, errSecAuthFailed] {
+            let backend = MockKeychainBackend(updateStatuses: [blockedStatus])
+            let store = KeychainStore(service: "com.tidaltype.test.mock", account: "mac", backend: backend)
+            try store.saveAPIKey("NEW_API_KEY")
+            #expect(backend.updateSawNonInteractiveLAContext == true)
+            #expect(backend.calls == ["update", "delete", "add"])
+        }
+
+        let notFoundBackend = MockKeychainBackend(updateStatuses: [errSecItemNotFound])
+        let notFoundStore = KeychainStore(service: "com.tidaltype.test.mock", account: "mac", backend: notFoundBackend)
+        try notFoundStore.saveAPIKey("NEW_API_KEY")
+        #expect(notFoundBackend.updateSawNonInteractiveLAContext == true)
+        #expect(notFoundBackend.calls == ["update", "add"])
+
+        let ioErrorBackend = MockKeychainBackend(updateStatuses: [errSecIO])
+        let ioErrorStore = KeychainStore(service: "com.tidaltype.test.mock", account: "mac", backend: ioErrorBackend)
+        do {
+            try ioErrorStore.saveAPIKey("NEW_API_KEY")
+            Issue.record("Expected unexpectedStatus(errSecIO)")
+        } catch let err as KeychainError {
+            #expect(err == .unexpectedStatus(errSecIO))
+        }
+        #expect(ioErrorBackend.calls == ["update"])
+
+        // 2. beginPushToTalk fast-fails synchronously via non-interactive hasAPIKey() without calling readAPIKey().
+        final class NonInteractiveSpyKeychain: KeychainStoring, @unchecked Sendable {
+            private let lock = NSLock()
+            private let present: Bool
+            private let blockSemaphore: DispatchSemaphore?
+            private let readStartedSemaphore: DispatchSemaphore?
+            private let readReturnValue: String?
+            private var _hasCalls = 0
+            private var _readCalls = 0
+
+            init(
+                present: Bool,
+                blockSemaphore: DispatchSemaphore? = nil,
+                readStartedSemaphore: DispatchSemaphore? = nil,
+                readReturnValue: String? = "DUMMY_ASYNC_KEY"
+            ) {
+                self.present = present
+                self.blockSemaphore = blockSemaphore
+                self.readStartedSemaphore = readStartedSemaphore
+                self.readReturnValue = readReturnValue
+            }
+
+            var hasCalls: Int { lock.withLock { _hasCalls } }
+            var readCalls: Int { lock.withLock { _readCalls } }
+
+            func hasAPIKey() -> Bool {
+                lock.withLock { _hasCalls += 1 }
+                return present
+            }
+
+            func readAPIKey() throws -> String? {
+                lock.withLock { _readCalls += 1 }
+                readStartedSemaphore?.signal()
+                _ = blockSemaphore?.wait(timeout: .now() + .seconds(5))
+                return readReturnValue
+            }
+
+            func saveAPIKey(_ key: String) throws {}
+            func deleteAPIKey() throws {}
+        }
+
+        let missingKeychain = NonInteractiveSpyKeychain(present: false)
+        let missingCoord = VoiceTypingCoordinator(
+            keychainStore: missingKeychain,
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: MockAudioCaptureEngine(),
+            textInjector: SpyVoiceTextInjector()
+        )
+        missingCoord.beginPushToTalk(customVocabulary: [], pasteboardFallback: false)
+        #expect(missingCoord.state == .error("Gemini API key is not configured."))
+        #expect(missingKeychain.hasCalls == 1)
+        #expect(missingKeychain.readCalls == 0)
+
+        // 3. Blocking readAPIKey() (simulating SecurityAgent prompt) does NOT block beginPushToTalk caller thread,
+        //    and cancelPushToTalk() cancels cleanly without deadlocking.
+        let gate = DispatchSemaphore(value: 0)
+        let readEntered = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+
+        let blockingKeychain = NonInteractiveSpyKeychain(
+            present: true,
+            blockSemaphore: gate,
+            readStartedSemaphore: readEntered,
+            readReturnValue: "DUMMY_BLOCKED_KEY"
+        )
+        let blockingCapture = MockAudioCaptureEngine()
+        let blockingCoord = VoiceTypingCoordinator(
+            keychainStore: blockingKeychain,
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: blockingCapture,
+            textInjector: SpyVoiceTextInjector(),
+            transportFactory: { _, _ in ScriptedTransport(responses: [.success(#"{"setupComplete":{}}"#)], waitForStreamEnd: true) },
+            silenceTailDurationMs: 0
+        )
+
+        let beginStart = ContinuousClock.now
+        blockingCoord.beginPushToTalk(customVocabulary: [], pasteboardFallback: false)
+        let beginElapsed = ContinuousClock.now - beginStart
+        #expect(beginElapsed < .milliseconds(250), "beginPushToTalk must not block caller on readAPIKey(), took \(beginElapsed)")
+        #expect(blockingCoord.state == .connecting)
+        let readDeadline = ContinuousClock.now + .seconds(2)
+        while blockingKeychain.readCalls == 0 && ContinuousClock.now < readDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(blockingKeychain.readCalls == 1)
+
+        // Cancelling while readAPIKey() is blocked immediately stops capture and transitions to .idle.
+        blockingCoord.cancelPushToTalk()
+        #expect(blockingCoord.state == .idle)
+        #expect(blockingCapture.startCount == 1)
+        #expect(blockingCapture.stopCount == 1)
+    }
+
+    @Test("Audit #8: endPushToTalkAndWait awaits active session in .listening startup race via pendingStartID")
+    func endPushToTalkAndWaitHandlesListeningStartupRace() async throws {
+        final class DelayedFinalTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var setupSent = false
+            private var streamEndSeen = false
+            private var finalSent = false
+            private var waitCont: CheckedContinuation<Void, Error>?
+            private var closed = false
+
+            func sendText(_ text: String) async throws {
+                if text.contains("audioStreamEnd") {
+                    let c = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                        streamEndSeen = true
+                        let p = waitCont
+                        waitCont = nil
+                        return p
+                    }
+                    c?.resume()
+                }
+            }
+
+            func receiveText() async throws -> String {
+                let isFirst = lock.withLock { () -> Bool in
+                    if !setupSent {
+                        setupSent = true
+                        return true
+                    }
+                    return false
+                }
+                if isFirst {
+                    return #"{"setupComplete":{}}"#
+                }
+                let shouldWait = lock.withLock { !streamEndSeen && !closed }
+                if shouldWait {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                        let done = lock.withLock { () -> Bool in
+                            if closed || streamEndSeen { return true }
+                            waitCont = cont
+                            return false
+                        }
+                        if done {
+                            if lock.withLock({ closed }) {
+                                cont.resume(throwing: CancellationError())
+                            } else {
+                                cont.resume()
+                            }
+                        }
+                    }
+                }
+                let shouldDeliverFinal = lock.withLock { () -> Bool in
+                    if !finalSent {
+                        finalSent = true
+                        return true
+                    }
+                    return false
+                }
+                if shouldDeliverFinal {
+                    try await Task.sleep(for: .milliseconds(50))
+                    return #"{"serverContent":{"inputTranscription":{"text":"Startup race ok","languageCode":"en"},"generationComplete":true}}"#
+                }
+                throw CancellationError()
+            }
+
+            func close() async {
+                let c = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                    closed = true
+                    let p = waitCont
+                    waitCont = nil
+                    return p
+                }
+                c?.resume(throwing: CancellationError())
+            }
+        }
+
+        let spy = SpyVoiceTextInjector()
+        let coordinator = VoiceTypingCoordinator(
+            keychainStore: MockKeychainStore(initial: "DUMMY_LISTENING_RACE"),
+            permissionChecker: MockMicPermissionChecker(),
+            audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x07, count: 3_200)]),
+            textInjector: spy,
+            transportFactory: { _, _ in DelayedFinalTransport() },
+            flushTimeout: .milliseconds(500),
+            diffThrottleInterval: .zero,
+            silenceTailDurationMs: 0
+        )
+
+        final class RaceSync: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _reachedListening = false
+            let endRequestedInListening = DispatchSemaphore(value: 0)
+            var reachedListening: Bool { lock.withLock { _reachedListening } }
+            func markReachedListening() { lock.withLock { _reachedListening = true } }
+        }
+        let sync = RaceSync()
+
+        coordinator.onBeforeCompleteBeginningSessionForTesting = { [weak coordinator] in
+            guard let coordinator else { return }
+            let deadline = Date().addingTimeInterval(2.0)
+            while coordinator.state != .listening && Date() < deadline {
+                usleep(1_000)
+            }
+            sync.markReachedListening()
+            // Hold before completeBeginningSession until endPushToTalkAndWait() has entered .finishing while sessionTask == nil.
+            let waitEndDeadline = Date().addingTimeInterval(2.0)
+            while coordinator.state != .finishing && Date() < waitEndDeadline {
+                usleep(1_000)
+            }
+            _ = sync.endRequestedInListening.wait(timeout: .now() + .milliseconds(25))
+        }
+
+        let beginTask = Task.detached {
+            coordinator.beginPushToTalk(customVocabulary: [], pasteboardFallback: false)
+        }
+
+        let listenDeadline = ContinuousClock.now + .seconds(2)
+        while !sync.reachedListening && ContinuousClock.now < listenDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(sync.reachedListening)
+        #expect(coordinator.state == .listening)
+
+        // Call endPushToTalkAndWait() while state == .listening AND sessionTask == nil AND startingSessionID == activeID.
+        let endTask = Task {
+            await coordinator.endPushToTalkAndWait()
+        }
+        await beginTask.value
+        sync.endRequestedInListening.signal()
+        await endTask.value
+
+        #expect(coordinator.state == .idle)
+        #expect(spy.renderedText() == "Startup race ok")
     }
 }

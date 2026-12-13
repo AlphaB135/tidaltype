@@ -6,6 +6,71 @@ import LayoutKit
 import SwiftUI
 import TidalTypeAppCore
 
+private final class HotkeyRecorderCleanupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hotkeyMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var activeRecording = false
+    private weak var hotkeyRegistry: HotkeyRegistry?
+
+    var isActive: Bool {
+        lock.withLock { activeRecording || hotkeyMonitor != nil || resignActiveObserver != nil }
+    }
+
+    func store(
+        monitor: Any?,
+        resignObserver: NSObjectProtocol?,
+        hotkeyRegistry: HotkeyRegistry?
+    ) {
+        let previous: (monitor: Any?, observer: NSObjectProtocol?) = lock.withLock {
+            let oldMonitor = hotkeyMonitor
+            let oldObserver = resignActiveObserver
+            hotkeyMonitor = monitor
+            resignActiveObserver = resignObserver
+            self.hotkeyRegistry = hotkeyRegistry
+            activeRecording = true
+            return (oldMonitor, oldObserver)
+        }
+
+        Self.remove(monitor: previous.monitor, observer: previous.observer)
+    }
+
+    func cleanup() {
+        let previous: (monitor: Any?, observer: NSObjectProtocol?, registry: HotkeyRegistry?) = lock.withLock {
+            let oldMonitor = hotkeyMonitor
+            let oldObserver = resignActiveObserver
+            let registry = activeRecording ? hotkeyRegistry : nil
+            hotkeyMonitor = nil
+            resignActiveObserver = nil
+            hotkeyRegistry = nil
+            activeRecording = false
+            return (oldMonitor, oldObserver, registry)
+        }
+
+        Self.remove(monitor: previous.monitor, observer: previous.observer)
+        previous.registry?.setRecordingHotkey(false)
+    }
+
+    private static func remove(monitor: Any?, observer: NSObjectProtocol?) {
+        guard monitor != nil || observer != nil else { return }
+        if Thread.isMainThread {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        } else {
+            nonisolated(unsafe) let detachedMonitor = monitor
+            nonisolated(unsafe) let detachedObserver = observer
+            DispatchQueue.main.async {
+                if let detachedMonitor { NSEvent.removeMonitor(detachedMonitor) }
+                if let detachedObserver { NotificationCenter.default.removeObserver(detachedObserver) }
+            }
+        }
+    }
+
+    deinit {
+        cleanup()
+    }
+}
+
 @MainActor
 final class SettingsUIState: ObservableObject {
     @Published var draftConfig: EngineConfig
@@ -17,17 +82,21 @@ final class SettingsUIState: ObservableObject {
     @Published var selectedDictionaryLanguage: Language = .english
     @Published var newDictionaryWord: String = ""
     @Published var dictionaryImportMessage: String?
+    @Published var isImportingDictionary: Bool = false
     @Published var apiKeyInput: String = ""
     @Published var keychainFeedback: String?
 
     private weak var coordinator: AppCoordinator?
-    private var hotkeyMonitor: Any?
-    private var resignActiveObserver: NSObjectProtocol?
+    private let cleanupBox = HotkeyRecorderCleanupBox()
     private var recorderSession: HotkeyRecorderSession?
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
         self.draftConfig = coordinator.engineConfig
+    }
+
+    deinit {
+        cleanupBox.cleanup()
     }
 
     func startRecordingHotkey(
@@ -40,7 +109,7 @@ final class SettingsUIState: ObservableObject {
         recorderSession = HotkeyRecorderSession(allowsModifierOnly: action == .pushToTalk)
         recordingAction = action
 
-        resignActiveObserver = NotificationCenter.default.addObserver(
+        let resignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
             queue: .main
@@ -50,7 +119,7 @@ final class SettingsUIState: ObservableObject {
             }
         }
 
-        hotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self else { return event }
             let mods = Self.modifiers(from: event.modifierFlags)
             if event.type == .keyDown {
@@ -64,7 +133,7 @@ final class SettingsUIState: ObservableObject {
                     self.stopRecordingHotkey()
                     return nil
                 case .pending, .ignored:
-                    return event
+                    return nil
                 }
             } else if event.type == .flagsChanged {
                 let outcome = self.recorderSession?.handleFlagsChanged(keyCode: event.keyCode, modifiers: mods) ?? .ignored
@@ -82,20 +151,24 @@ final class SettingsUIState: ObservableObject {
             }
             return event
         }
+
+        cleanupBox.store(
+            monitor: monitor,
+            resignObserver: resignObserver,
+            hotkeyRegistry: coordinator?.hotkeyRegistry
+        )
     }
 
     func stopRecordingHotkey() {
-        if let hotkeyMonitor {
-            NSEvent.removeMonitor(hotkeyMonitor)
-            self.hotkeyMonitor = nil
-        }
-        if let resignActiveObserver {
-            NotificationCenter.default.removeObserver(resignActiveObserver)
-            self.resignActiveObserver = nil
-        }
+        let wasRecording = (recordingAction != nil) || cleanupBox.isActive
+        cleanupBox.cleanup()
         recorderSession = nil
-        recordingAction = nil
-        coordinator?.setRecordingHotkey(false)
+        if recordingAction != nil {
+            recordingAction = nil
+        }
+        if wasRecording {
+            coordinator?.setRecordingHotkey(false)
+        }
     }
 
     private static func modifiers(from flags: NSEvent.ModifierFlags) -> HotkeyModifiers {
@@ -114,10 +187,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let coordinator: AppCoordinator
     private let uiState: SettingsUIState
     private var permissionPollTask: Task<Void, Never>?
+    private var permissionPollGeneration: UInt64 = 0
+    private var lastObservedAccessibilityGranted: Bool
+
+    private var needsPermissionPolling: Bool {
+        !coordinator.accessibilityGranted
+            || !coordinator.isEventTapActive
+            || coordinator.microphoneStatus != .authorized
+    }
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
         self.uiState = SettingsUIState(coordinator: coordinator)
+        self.lastObservedAccessibilityGranted = coordinator.accessibilityGranted
         let hostingController = NSHostingController(
             rootView: SettingsView(coordinator: coordinator, uiState: uiState)
         )
@@ -142,43 +224,71 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func showAndActivate() {
         coordinator.refreshStatus()
+        lastObservedAccessibilityGranted = coordinator.accessibilityGranted
         uiState.draftConfig = coordinator.engineConfig
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        startPermissionPolling()
+        startPermissionPollingIfNeeded()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         _ = notification
         coordinator.refreshStatus()
+        lastObservedAccessibilityGranted = coordinator.accessibilityGranted
         if coordinator.accessibilityGranted && !coordinator.isEventTapActive {
-            coordinator.restartPipeline()
+            _ = coordinator.recoverEventTapIfNeeded()
         }
+        startPermissionPollingIfNeeded()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        _ = notification
+        uiState.stopRecordingHotkey()
     }
 
     func windowWillClose(_ notification: Notification) {
         _ = notification
+        uiState.stopRecordingHotkey()
         stopPermissionPolling()
     }
 
-    private func startPermissionPolling() {
-        stopPermissionPolling()
+    private func startPermissionPollingIfNeeded() {
+        guard needsPermissionPolling, window?.isVisible == true else {
+            stopPermissionPolling()
+            return
+        }
+        guard permissionPollTask == nil else { return }
+        permissionPollGeneration &+= 1
+        let generation = permissionPollGeneration
         permissionPollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self, self.window?.isVisible == true else {
+                guard !Task.isCancelled,
+                      let self,
+                      self.permissionPollGeneration == generation,
+                      self.window?.isVisible == true else {
                     break
                 }
                 self.coordinator.refreshStatus()
-                if self.coordinator.accessibilityGranted && !self.coordinator.isEventTapActive {
-                    self.coordinator.restartPipeline()
+                let isTrusted = self.coordinator.accessibilityGranted
+                let newlyTrusted = !self.lastObservedAccessibilityGranted && isTrusted
+                self.lastObservedAccessibilityGranted = isTrusted
+                if newlyTrusted && !self.coordinator.isEventTapActive {
+                    _ = self.coordinator.recoverEventTapIfNeeded()
                 }
+                if !self.needsPermissionPolling {
+                    break
+                }
+            }
+            if let self, self.permissionPollGeneration == generation {
+                self.permissionPollTask = nil
             }
         }
     }
 
     private func stopPermissionPolling() {
+        permissionPollGeneration &+= 1
         permissionPollTask?.cancel()
         permissionPollTask = nil
     }

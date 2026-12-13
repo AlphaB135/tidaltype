@@ -29,11 +29,23 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
     private var beginCompletionWaiters: [UInt64: [CheckedContinuation<Task<Void, Never>?, Never>]] = [:]
     private var sessionTask: Task<Void, Never>?
     private var activeClient: GeminiLiveClient?
+    private var activeSignalBox: SessionLoopSignalBox?
+    private var captureFailure: AudioCaptureError?
     private var frameRingBuffer = PCMFrameRingBuffer()
     private var isSetupComplete = false
     private var endRequested = false
     private var capturedAnyAudio = false
     private var frameContinuation: AsyncStream<Data>.Continuation?
+    private var _onBeforeCompleteBeginningSessionForTesting: (@Sendable () -> Void)?
+
+    internal var onBeforeCompleteBeginningSessionForTesting: (@Sendable () -> Void)? {
+        get {
+            lock.withLock { _onBeforeCompleteBeginningSessionForTesting }
+        }
+        set {
+            lock.withLock { _onBeforeCompleteBeginningSessionForTesting = newValue }
+        }
+    }
 
     public var state: VoiceSessionState {
         lock.lock()
@@ -142,7 +154,7 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
         }
 
         var streamContinuation: AsyncStream<Data>.Continuation?
-        let frameStream = AsyncStream<Data> { continuation in
+        let frameStream = AsyncStream<Data>(bufferingPolicy: .bufferingNewest(120)) { continuation in
             streamContinuation = continuation
         }
 
@@ -165,6 +177,8 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
         _state = .connecting
         startingSessionID = mySessionID
         sessionTask = nil
+        activeSignalBox = nil
+        captureFailure = nil
         frameRingBuffer = PCMFrameRingBuffer()
         isSetupComplete = false
         endRequested = false
@@ -201,15 +215,8 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
             return
         }
 
-        let apiKey: String
-        do {
-            guard let readKey = try keychainStore.readAPIKey(), !readKey.isEmpty else {
-                abortStart(errorMessage: "Gemini API key is not configured.")
-                return
-            }
-            apiKey = readKey
-        } catch {
-            abortStart(errorMessage: SecretScrubber.scrub(error.localizedDescription))
+        guard keychainStore.hasAPIKey() else {
+            abortStart(errorMessage: "Gemini API key is not configured.")
             return
         }
 
@@ -250,9 +257,14 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
                         _ = audioCapture.stopCapture()
                         activeCaptureSessionID = nil
                     }
-                    try audioCapture.startCapture { [weak self] frame in
-                        self?.handleCapturedFrame(frame, sessionID: mySessionID)
-                    }
+                    try audioCapture.startCapture(
+                        onFrame: { [weak self] frame in
+                            self?.handleCapturedFrame(frame, sessionID: mySessionID)
+                        },
+                        onError: { [weak self] error in
+                            self?.handleCaptureError(error, sessionID: mySessionID)
+                        }
+                    )
                     activeCaptureSessionID = mySessionID
                     return true
                 }
@@ -264,7 +276,7 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
                     return
                 }
             } catch {
-                let scrubbed = SecretScrubber.scrub(String(describing: error), apiKey: apiKey)
+                let scrubbed = SecretScrubber.scrub(String(describing: error))
                 abortStart(errorMessage: scrubbed)
                 return
             }
@@ -274,7 +286,7 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
             guard let self else { return }
             await self.runLiveSession(
                 sessionID: mySessionID,
-                apiKey: apiKey,
+                keychainStore: keychainStore,
                 initialAuthStatus: authStatus,
                 customVocabulary: customVocabulary,
                 pasteboardFallback: pasteboardFallback,
@@ -284,6 +296,9 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
                 textInjector: textInjector
             )
         }
+
+        let beforeAttachHook = lock.withLock { _onBeforeCompleteBeginningSessionForTesting }
+        beforeAttachHook?()
 
         let (attached, waiters) = completeBeginningSession(sessionID: mySessionID, task: task)
         if !attached {
@@ -354,6 +369,7 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
 
         let taskToCancel: Task<Void, Never>?
         let clientToClose: GeminiLiveClient?
+        let signalBoxToFinish: SessionLoopSignalBox?
         let continuationToFinish: AsyncStream<Data>.Continuation?
         let captureToStop: (any AudioCaptureProviding)?
         let waitersToCancel: [UInt64: [CheckedContinuation<Task<Void, Never>?, Never>]]
@@ -369,6 +385,9 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
         sessionTask = nil
         clientToClose = activeClient
         activeClient = nil
+        signalBoxToFinish = activeSignalBox
+        activeSignalBox = nil
+        captureFailure = nil
         continuationToFinish = frameContinuation
         frameContinuation = nil
         isSetupComplete = false
@@ -382,6 +401,7 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
                 waiter.resume(returning: nil)
             }
         }
+        signalBoxToFinish?.finish()
         continuationToFinish?.finish()
         captureLock.withLock {
             if let capID = activeCaptureSessionID, capID < cancelID {
@@ -453,6 +473,9 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
             shouldTransitionFinishing = true
             continuationToFinish = frameContinuation
             frameContinuation = nil
+            if activeTask == nil, startingSessionID == activeID {
+                pendingStartID = activeID
+            }
         case .finishing:
             if activeTask == nil, startingSessionID == activeID {
                 pendingStartID = activeID
@@ -489,9 +512,74 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
         targetContinuation?.yield(frame)
     }
 
+    private func handleCaptureError(_ error: AudioCaptureError, sessionID: UInt64) {
+        let signalBox: SessionLoopSignalBox? = lock.withLock {
+            guard currentSessionID == sessionID, !endRequested else { return nil }
+            if captureFailure == nil {
+                captureFailure = error
+            }
+            return activeSignalBox
+        }
+        signalBox?.signalCaptureError(error)
+    }
+
+    private static func readAPIKeyAsync(from keychainStore: any KeychainStoring) async throws -> String? {
+        try Task.checkCancellation()
+
+        final class ReadContinuationBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<String?, Error>?
+            private var outcome: Result<String?, Error>?
+
+            var isResolved: Bool {
+                lock.withLock { outcome != nil }
+            }
+
+            func attach(_ cont: CheckedContinuation<String?, Error>) {
+                let immediate: Result<String?, Error>? = lock.withLock {
+                    if let existing = outcome { return existing }
+                    continuation = cont
+                    return nil
+                }
+                if let immediate {
+                    cont.resume(with: immediate)
+                }
+            }
+
+            func resolve(_ result: Result<String?, Error>) {
+                let pending: CheckedContinuation<String?, Error>? = lock.withLock {
+                    guard outcome == nil else { return nil }
+                    outcome = result
+                    let cont = continuation
+                    continuation = nil
+                    return cont
+                }
+                pending?.resume(with: result)
+            }
+        }
+
+        let box = ReadContinuationBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                box.attach(continuation)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard !box.isResolved else { return }
+                    do {
+                        let key = try keychainStore.readAPIKey()
+                        box.resolve(.success(key))
+                    } catch {
+                        box.resolve(.failure(error))
+                    }
+                }
+            }
+        } onCancel: {
+            box.resolve(.failure(CancellationError()))
+        }
+    }
+
     private func runLiveSession(
         sessionID: UInt64,
-        apiKey: String,
+        keychainStore: any KeychainStoring,
         initialAuthStatus: AVAuthorizationStatus,
         customVocabulary: [String],
         pasteboardFallback: Bool,
@@ -522,12 +610,21 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
         }
         guard registered else { return }
 
+        let stateBox = SessionTranscriptBox(
+            pasteboardFallback: pasteboardFallback,
+            diffThrottleInterval: diffThrottleInterval,
+            deletionGranularityProvider: deletionGranularityProvider,
+            textInjector: textInjector
+        )
+
+        var resolvedAPIKey: String?
         do {
             if initialAuthStatus == .notDetermined {
                 let granted = await permissionChecker.requestAccess()
                 try Task.checkCancellation()
                 guard isSessionCurrent(sessionID) else { return }
                 guard granted else {
+                    clearSessionStateIfCurrent(sessionID)
                     transitionState(.error("Microphone permission denied."), expectedSessionID: sessionID)
                     return
                 }
@@ -538,17 +635,66 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
                         _ = audioCapture.stopCapture()
                         activeCaptureSessionID = nil
                     }
-                    try audioCapture.startCapture { [weak self] frame in
-                        self?.handleCapturedFrame(frame, sessionID: sessionID)
-                    }
+                    try audioCapture.startCapture(
+                        onFrame: { [weak self] frame in
+                            self?.handleCapturedFrame(frame, sessionID: sessionID)
+                        },
+                        onError: { [weak self] error in
+                            self?.handleCaptureError(error, sessionID: sessionID)
+                        }
+                    )
                     activeCaptureSessionID = sessionID
                     return true
                 }
                 guard started else {
                     await client.close()
+                    clearSessionStateIfCurrent(sessionID)
                     transitionState(.idle, expectedSessionID: sessionID)
                     return
                 }
+            }
+
+            let apiKey: String
+            do {
+                guard let readKey = try await Self.readAPIKeyAsync(from: keychainStore), !readKey.isEmpty else {
+                    captureLock.withLock {
+                        if activeCaptureSessionID == sessionID {
+                            _ = audioCapture.stopCapture()
+                            activeCaptureSessionID = nil
+                        }
+                    }
+                    if isSessionCurrent(sessionID) {
+                        clearSessionStateIfCurrent(sessionID)
+                        transitionState(.error("Gemini API key is not configured."), expectedSessionID: sessionID)
+                    }
+                    return
+                }
+                apiKey = readKey
+                resolvedAPIKey = readKey
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                captureLock.withLock {
+                    if activeCaptureSessionID == sessionID {
+                        _ = audioCapture.stopCapture()
+                        activeCaptureSessionID = nil
+                    }
+                }
+                if isSessionCurrent(sessionID) {
+                    clearSessionStateIfCurrent(sessionID)
+                    transitionState(
+                        .error(SecretScrubber.scrub(error.localizedDescription)),
+                        expectedSessionID: sessionID
+                    )
+                }
+                return
+            }
+
+            try Task.checkCancellation()
+            guard isSessionCurrent(sessionID) else { return }
+
+            if let preConnectCaptureError = lock.withLock({ captureFailure }) {
+                throw preConnectCaptureError
             }
 
             try await client.reconnect(
@@ -565,53 +711,168 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
                 return
             }
 
-            let (preSetupFrames, alreadyEnded) = lock.withLock {
+            let signalBox = SessionLoopSignalBox(maxBufferedFrames: 120)
+            let (preSetupFrames, alreadyEnded, preLoopCaptureError) = lock.withLock { () -> ([Data], Bool, AudioCaptureError?) in
                 isSetupComplete = true
+                activeSignalBox = signalBox
                 let drained = frameRingBuffer.drainAll()
                 let ended = endRequested
-                return (drained, ended)
+                return (drained, ended, captureFailure)
+            }
+
+            let forwardTask = Task {
+                for await frame in frameStream {
+                    signalBox.pushAudioFrame(frame)
+                }
+                signalBox.markAudioEnded()
+            }
+            defer {
+                lock.withLock {
+                    if activeSignalBox === signalBox {
+                        activeSignalBox = nil
+                    }
+                }
+                forwardTask.cancel()
+                signalBox.finish()
+            }
+
+            if let preLoopCaptureError {
+                await client.close()
+                throw preLoopCaptureError
             }
 
             transitionState(alreadyEnded ? .finishing : .listening, expectedSessionID: sessionID)
 
-            for frame in preSetupFrames {
-                try Task.checkCancellation()
-                try await client.sendAudioFrame(frame)
-            }
-
-            let stateBox = SessionTranscriptBox(
-                pasteboardFallback: pasteboardFallback,
-                diffThrottleInterval: diffThrottleInterval,
-                deletionGranularityProvider: deletionGranularityProvider,
-                textInjector: textInjector
-            )
-
-            let receiveTask = Task {
-                while !Task.isCancelled {
-                    let events = try await client.receiveEvents()
-                    for event in events {
-                        let shouldStop = try stateBox.handle(event: event)
-                        if shouldStop {
-                            return
+            func spawnReceiveTask(generation: UInt64) -> Task<Void, Error> {
+                Task {
+                    do {
+                        while !Task.isCancelled {
+                            let events = try await client.receiveEvents()
+                            for event in events {
+                                if case .goAway = event {
+                                    signalBox.signalGoAway(generation: generation)
+                                    continue
+                                }
+                                let shouldStop = try stateBox.handle(event: event)
+                                if shouldStop {
+                                    return
+                                }
+                            }
                         }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if !stateBox.isAudioStreamEndSent {
+                            signalBox.signalInterrupt(generation: generation, error: error)
+                        }
+                        throw error
                     }
                 }
             }
+
+            var transportGeneration: UInt64 = 1
+            var midHoldReconnectCount = 0
+            let maxMidHoldReconnects = 10
+            var transportClosedAfterEnd = false
+            var activeReceiveTask = spawnReceiveTask(generation: transportGeneration)
             defer {
-                receiveTask.cancel()
+                activeReceiveTask.cancel()
+            }
+
+            func performMidHoldReconnect(failedFrame: Data?) async throws {
+                midHoldReconnectCount += 1
+                transportGeneration &+= 1
+                let nextGeneration = transportGeneration
+
+                activeReceiveTask.cancel()
+                await client.close()
+                _ = await activeReceiveTask.result
+
+                try Task.checkCancellation()
+                guard isSessionCurrent(sessionID) else { return }
+
+                try stateBox.commitInFlightUtteranceForReconnect()
+
+                try await client.reconnect(
+                    apiKey: apiKey,
+                    mode: transcriptionMode,
+                    languageCodes: languageCodes,
+                    customVocabulary: customVocabulary,
+                    setupTimeout: setupTimeout,
+                    maxAttempts: 2
+                )
+                try Task.checkCancellation()
+                guard isSessionCurrent(sessionID) else {
+                    await client.close()
+                    return
+                }
+
+                activeReceiveTask = spawnReceiveTask(generation: nextGeneration)
+                if let failedFrame {
+                    try await client.sendAudioFrame(failedFrame)
+                }
             }
 
             do {
-                for await frame in frameStream {
-                    if Task.isCancelled || !isSessionCurrent(sessionID) {
-                        break
+                for frame in preSetupFrames {
+                    try Task.checkCancellation()
+                    guard isSessionCurrent(sessionID) else { break }
+                    do {
+                        try await client.sendAudioFrame(frame)
+                    } catch {
+                        if !Task.isCancelled,
+                           isSessionCurrent(sessionID),
+                           !isEndRequested(sessionID),
+                           Self.isRetryableMidHoldError(error),
+                           midHoldReconnectCount < maxMidHoldReconnects {
+                            try await performMidHoldReconnect(failedFrame: frame)
+                        } else {
+                            throw error
+                        }
                     }
-                    try await client.sendAudioFrame(frame)
+                }
+
+                streamingLoop: while !Task.isCancelled && isSessionCurrent(sessionID) {
+                    let action = await signalBox.nextAction(currentGeneration: transportGeneration)
+                    switch action {
+                    case .cancelled, .audioEnded:
+                        break streamingLoop
+                    case let .captureFailed(captureError):
+                        throw captureError
+                    case .serverGoAway:
+                        guard !isEndRequested(sessionID) else { continue }
+                        guard midHoldReconnectCount < maxMidHoldReconnects else { continue }
+                        try await performMidHoldReconnect(failedFrame: nil)
+                    case let .transportInterrupted(error):
+                        if isEndRequested(sessionID) {
+                            transportClosedAfterEnd = true
+                            break streamingLoop
+                        }
+                        guard Self.isRetryableMidHoldError(error), midHoldReconnectCount < maxMidHoldReconnects else {
+                            throw error
+                        }
+                        try await performMidHoldReconnect(failedFrame: nil)
+                    case let .audioFrame(frame):
+                        do {
+                            try await client.sendAudioFrame(frame)
+                        } catch {
+                            if Task.isCancelled || !isSessionCurrent(sessionID) {
+                                throw error
+                            }
+                            if !isEndRequested(sessionID),
+                               Self.isRetryableMidHoldError(error),
+                               midHoldReconnectCount < maxMidHoldReconnects {
+                                try await performMidHoldReconnect(failedFrame: frame)
+                            } else {
+                                throw error
+                            }
+                        }
+                    }
                 }
 
                 try Task.checkCancellation()
                 guard isSessionCurrent(sessionID) else {
-                    receiveTask.cancel()
+                    activeReceiveTask.cancel()
                     await client.close()
                     return
                 }
@@ -625,72 +886,101 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
                 }
                 try Task.checkCancellation()
                 guard isSessionCurrent(sessionID) else {
-                    receiveTask.cancel()
+                    activeReceiveTask.cancel()
                     await client.close()
                     return
                 }
-                if let trailingPCM, !trailingPCM.isEmpty {
-                    lock.withLock {
-                        capturedAnyAudio = true
-                    }
-                    try await client.sendAudioFrame(trailingPCM)
-                }
 
-                let hadAudio = lock.withLock {
-                    capturedAnyAudio || !preSetupFrames.isEmpty
-                }
-
-                if hadAudio && silenceTailDurationMs > 0 {
-                    let silenceByteCount = (16_000 * 2 * silenceTailDurationMs) / 1_000
-                    let silenceData = Data(count: silenceByteCount)
-                    var offset = 0
-                    while offset < silenceData.count {
-                        try Task.checkCancellation()
-                        guard isSessionCurrent(sessionID) else {
-                            receiveTask.cancel()
-                            await client.close()
-                            return
+                if !transportClosedAfterEnd {
+                    if let trailingPCM, !trailingPCM.isEmpty {
+                        lock.withLock {
+                            capturedAnyAudio = true
                         }
-                        let end = min(offset + AVAudioCaptureEngine.frameByteCount, silenceData.count)
-                        try await client.sendAudioFrame(Data(silenceData[offset..<end]))
-                        offset = end
+                        try await client.sendAudioFrame(trailingPCM)
                     }
-                }
 
-                try Task.checkCancellation()
-                guard isSessionCurrent(sessionID) else {
-                    receiveTask.cancel()
-                    await client.close()
-                    return
+                    let hadAudio = lock.withLock {
+                        capturedAnyAudio || !preSetupFrames.isEmpty
+                    }
+
+                    if hadAudio && silenceTailDurationMs > 0 {
+                        let silenceByteCount = (16_000 * 2 * silenceTailDurationMs) / 1_000
+                        let silenceData = Data(count: silenceByteCount)
+                        var offset = 0
+                        while offset < silenceData.count {
+                            try Task.checkCancellation()
+                            guard isSessionCurrent(sessionID) else {
+                                activeReceiveTask.cancel()
+                                await client.close()
+                                return
+                            }
+                            let end = min(offset + AVAudioCaptureEngine.frameByteCount, silenceData.count)
+                            try await client.sendAudioFrame(Data(silenceData[offset..<end]))
+                            offset = end
+                        }
+                    }
+
+                    try Task.checkCancellation()
+                    guard isSessionCurrent(sessionID) else {
+                        activeReceiveTask.cancel()
+                        await client.close()
+                        return
+                    }
+                    stateBox.markAudioStreamEndSent()
+                    try await client.sendAudioStreamEnd()
+                } else {
+                    stateBox.markAudioStreamEndSent()
                 }
-                stateBox.markAudioStreamEndSent()
-                try await client.sendAudioStreamEnd()
             } catch {
-                receiveTask.cancel()
+                activeReceiveTask.cancel()
                 await client.close()
+                _ = await activeReceiveTask.result
                 throw error
             }
 
+            final class FlushTimeoutFlag: @unchecked Sendable {
+                private let lock = NSLock()
+                private var timedOut = false
+                func markTimedOut() { lock.withLock { timedOut = true } }
+                var didTimeout: Bool { lock.withLock { timedOut } }
+            }
+
+            let drainTask = activeReceiveTask
+            let flushTimeoutFlag = FlushTimeoutFlag()
             do {
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     group.addTask {
-                        try await receiveTask.value
+                        try await withTaskCancellationHandler {
+                            try await drainTask.value
+                        } onCancel: {
+                            drainTask.cancel()
+                        }
                     }
                     group.addTask {
                         try await Task.sleep(for: self.flushTimeout)
-                        receiveTask.cancel()
+                        try Task.checkCancellation()
+                        flushTimeoutFlag.markTimedOut()
+                        drainTask.cancel()
                         await client.close()
                     }
+                    defer { group.cancelAll() }
                     _ = try await group.next()
-                    group.cancelAll()
                 }
             } catch is CancellationError {
                 // Bounded drain timeout or explicit cancel; handled below.
             } catch let liveError as GeminiLiveError {
-                if case .transportClosed = liveError, stateBox.hasReceivedTranscript {
+                if flushTimeoutFlag.didTimeout {
+                    // Timeout-triggered client.close() unblocked drainTask before cancellation landed.
+                } else if case .transportClosed = liveError, stateBox.hasReceivedTranscript {
                     // Server closed cleanly after delivering transcript.
                 } else {
                     throw liveError
+                }
+            } catch {
+                if flushTimeoutFlag.didTimeout {
+                    // Timeout-triggered close raced with drainTask error.
+                } else {
+                    throw error
                 }
             }
 
@@ -728,9 +1018,46 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
             }
             await client.close()
             guard isSessionCurrent(sessionID) else { return }
+            if !Task.isCancelled && stateBox.hasReceivedTranscript {
+                // Preserve already-transcribed text (especially in pasteboard mode) even if
+                // reconnect failed permanently due to an offline network.
+                try? stateBox.flushFinalOutputIfNeeded()
+            }
             clearSessionStateIfCurrent(sessionID)
-            let scrubbed = SecretScrubber.scrub(String(describing: error), apiKey: apiKey)
+            let scrubbed = SecretScrubber.scrub(String(describing: error), apiKey: resolvedAPIKey)
             transitionState(.error(scrubbed), expectedSessionID: sessionID)
+        }
+    }
+
+    private func isEndRequested(_ sessionID: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentSessionID == sessionID && endRequested
+    }
+
+    private static func isRetryableMidHoldError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+        guard let liveError = error as? GeminiLiveError else {
+            return false
+        }
+        switch liveError {
+        case .connectionFailed, .setupTimeout, .notConnected:
+            return true
+        case let .transportClosed(closeCode, _):
+            // Do not blindly retry non-recoverable protocol / auth policy rejections.
+            if let code = closeCode, code == 1003 || code == 1007 || code == 1008 {
+                return false
+            }
+            return true
+        case let .setupRejected(closeCode, _):
+            if let code = closeCode, code == 1003 || code == 1007 || code == 1008 {
+                return false
+            }
+            return true
+        case .invalidPayload:
+            return false
         }
     }
 
@@ -738,6 +1065,8 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
         let continuationToFinish: AsyncStream<Data>.Continuation? = lock.withLock {
             guard currentSessionID == sessionID else { return nil }
             activeClient = nil
+            activeSignalBox = nil
+            captureFailure = nil
             let cont = frameContinuation
             frameContinuation = nil
             sessionTask = nil
@@ -780,6 +1109,166 @@ public final class VoiceTypingCoordinator: @unchecked Sendable {
     }
 }
 
+private enum SessionLoopAction: Sendable {
+    case audioFrame(Data)
+    case audioEnded
+    case serverGoAway
+    case transportInterrupted(any Error)
+    case captureFailed(AudioCaptureError)
+    case cancelled
+}
+
+/// Control-plane + bounded audio-frame multiplexer for `VoiceTypingCoordinator.runLiveSession`.
+/// High-frequency audio frames are bounded independently so they can NEVER evict or delay
+/// `.serverGoAway`, `.transportInterrupted`, `.captureFailed`, or `.audioEnded` control signals.
+private final class SessionLoopSignalBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxBufferedFrames: Int
+    private var audioFrames: [Data] = []
+    private var audioEnded = false
+    private var pendingGoAwayGeneration: UInt64?
+    private var pendingInterrupt: (generation: UInt64, error: any Error)?
+    private var pendingCaptureError: AudioCaptureError?
+    private var finished = false
+    private var cancelled = false
+    private var waiter: CheckedContinuation<SessionLoopAction, Never>?
+    private var waiterGeneration: UInt64 = 0
+
+    init(maxBufferedFrames: Int = 120) {
+        self.maxBufferedFrames = max(1, maxBufferedFrames)
+    }
+
+    func pushAudioFrame(_ frame: Data) {
+        let wake: (CheckedContinuation<SessionLoopAction, Never>, SessionLoopAction)? = lock.withLock {
+            guard !finished && !cancelled else { return nil }
+            if audioFrames.count >= maxBufferedFrames {
+                audioFrames.removeFirst()
+            }
+            audioFrames.append(frame)
+            return wakeWaiterLocked()
+        }
+        wake?.0.resume(returning: wake!.1)
+    }
+
+    func markAudioEnded() {
+        let wake: (CheckedContinuation<SessionLoopAction, Never>, SessionLoopAction)? = lock.withLock {
+            audioEnded = true
+            return wakeWaiterLocked()
+        }
+        wake?.0.resume(returning: wake!.1)
+    }
+
+    func signalGoAway(generation: UInt64) {
+        let wake: (CheckedContinuation<SessionLoopAction, Never>, SessionLoopAction)? = lock.withLock {
+            if let existing = pendingGoAwayGeneration, existing >= generation {
+                return nil
+            }
+            pendingGoAwayGeneration = generation
+            return wakeWaiterLocked()
+        }
+        wake?.0.resume(returning: wake!.1)
+    }
+
+    func signalInterrupt(generation: UInt64, error: any Error) {
+        let wake: (CheckedContinuation<SessionLoopAction, Never>, SessionLoopAction)? = lock.withLock {
+            if let existing = pendingInterrupt, existing.generation > generation {
+                return nil
+            }
+            pendingInterrupt = (generation, error)
+            return wakeWaiterLocked()
+        }
+        wake?.0.resume(returning: wake!.1)
+    }
+
+    func signalCaptureError(_ error: AudioCaptureError) {
+        let wake: (CheckedContinuation<SessionLoopAction, Never>, SessionLoopAction)? = lock.withLock {
+            if pendingCaptureError == nil {
+                pendingCaptureError = error
+            }
+            return wakeWaiterLocked()
+        }
+        wake?.0.resume(returning: wake!.1)
+    }
+
+    func finish() {
+        let pending: CheckedContinuation<SessionLoopAction, Never>? = lock.withLock {
+            finished = true
+            let w = waiter
+            waiter = nil
+            return w
+        }
+        pending?.resume(returning: .cancelled)
+    }
+
+    func nextAction(currentGeneration: UInt64) async -> SessionLoopAction {
+        if Task.isCancelled { return .cancelled }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let immediate: SessionLoopAction? = lock.withLock {
+                    if let action = dequeueLocked(currentGeneration: currentGeneration) {
+                        return action
+                    }
+                    waiter = continuation
+                    waiterGeneration = currentGeneration
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(returning: immediate)
+                }
+            }
+        } onCancel: {
+            self.cancelWaiter()
+        }
+    }
+
+    private func cancelWaiter() {
+        let pending: CheckedContinuation<SessionLoopAction, Never>? = lock.withLock {
+            cancelled = true
+            let w = waiter
+            waiter = nil
+            return w
+        }
+        pending?.resume(returning: .cancelled)
+    }
+
+    private func wakeWaiterLocked() -> (CheckedContinuation<SessionLoopAction, Never>, SessionLoopAction)? {
+        guard let w = waiter else { return nil }
+        guard let action = dequeueLocked(currentGeneration: waiterGeneration) else { return nil }
+        waiter = nil
+        return (w, action)
+    }
+
+    private func dequeueLocked(currentGeneration: UInt64) -> SessionLoopAction? {
+        if cancelled || finished {
+            return .cancelled
+        }
+        // Strict priority: control signals always preempt queued audio frames.
+        if let captureError = pendingCaptureError {
+            pendingCaptureError = nil
+            return .captureFailed(captureError)
+        }
+        if let interrupt = pendingInterrupt {
+            pendingInterrupt = nil
+            if interrupt.generation == currentGeneration {
+                return .transportInterrupted(interrupt.error)
+            }
+        }
+        if let goAwayGen = pendingGoAwayGeneration {
+            pendingGoAwayGeneration = nil
+            if goAwayGen == currentGeneration {
+                return .serverGoAway
+            }
+        }
+        if !audioFrames.isEmpty {
+            return .audioFrame(audioFrames.removeFirst())
+        }
+        if audioEnded {
+            return .audioEnded
+        }
+        return nil
+    }
+}
+
 private final class SessionTranscriptBox: @unchecked Sendable {
     private let lock = NSLock()
     private let pasteboardFallback: Bool
@@ -790,9 +1279,11 @@ private final class SessionTranscriptBox: @unchecked Sendable {
     private var differ = TranscriptDiffer()
     private var latestTranscript: String = ""
     private var pendingUninjectedInterim: String?
+    private var lastInjectedLiveTarget: String = ""
     private var finalizedSegments: [String] = []
     private var sawFinalTranscript = false
     private var sawCompletionSignal = false
+    private var hasActiveUnfinalizedSpeech = false
     private var streamEndSent = false
     private var hasCompletedUtterance = false
     private var needsInterUtteranceSpace = false
@@ -804,7 +1295,13 @@ private final class SessionTranscriptBox: @unchecked Sendable {
     var hasReceivedTranscript: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return sawFinalTranscript || hasCompletedUtterance || !latestTranscript.isEmpty
+        return sawFinalTranscript || hasCompletedUtterance || !latestTranscript.isEmpty || !finalizedSegments.isEmpty
+    }
+
+    var isAudioStreamEndSent: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return streamEndSent
     }
 
     init(
@@ -825,14 +1322,63 @@ private final class SessionTranscriptBox: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Commits any in-flight interim transcript before reconnecting mid-hold so the fresh
+    /// WebSocket appends after already-spoken text instead of backspacing or dropping it.
+    func commitInFlightUtteranceForReconnect() throws {
+        lock.lock()
+        let trailing = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trailing.isEmpty {
+            VoiceTranscriptNormalizer.mergeSegment(into: &finalizedSegments, incoming: trailing)
+        }
+        latestTranscript = ""
+        let pendingInterim = pendingUninjectedInterim
+        pendingUninjectedInterim = nil
+
+        let pendingEdit: TranscriptEdit?
+        if !pasteboardFallback {
+            if let liveSource = pendingInterim ?? (lastInjectedLiveTarget.isEmpty ? nil : lastInjectedLiveTarget) {
+                let trimmedTrailing = Self.trimmingTrailingWhitespace(liveSource)
+                let normalizedTarget = trimmedTrailing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? ""
+                    : trimmedTrailing
+                pendingEdit = differ.update(
+                    target: normalizedTarget,
+                    isFinal: true,
+                    deletionGranularity: deletionGranularityProvider()
+                )
+            } else {
+                differ.reset()
+                pendingEdit = nil
+            }
+            lastInjectedLiveTarget = ""
+        } else {
+            pendingEdit = nil
+        }
+
+        if !finalizedSegments.isEmpty {
+            needsInterUtteranceSpace = true
+            hasCompletedUtterance = true
+        }
+        activeUtterancePrefix = ""
+        sawFinalTranscript = false
+        sawCompletionSignal = false
+        hasActiveUnfinalizedSpeech = false
+        lock.unlock()
+
+        if let pendingEdit, !pendingEdit.isNoOp {
+            try textInjector.typeDiff(backspaceCount: pendingEdit.backspaceCount, appendText: pendingEdit.insertText)
+        }
+    }
+
     func handle(event: GeminiLiveEvent) throws -> Bool {
         switch event {
-        case .setupComplete:
+        case .setupComplete, .goAway:
             return false
         case .activityStart:
             lock.lock()
             sawFinalTranscript = false
             sawCompletionSignal = false
+            hasActiveUnfinalizedSpeech = true
             lock.unlock()
             return false
         case .interimTranscript(let text):
@@ -841,10 +1387,17 @@ private final class SessionTranscriptBox: @unchecked Sendable {
         case .finalTranscript(let text, _):
             try handleFinal(text)
             return evaluateCompletionAfterEvent()
-        case .generationComplete, .activityEnd, .turnComplete:
+        case .activityEnd:
             lock.lock()
             sawCompletionSignal = true
-            let done = evaluateCompletionLocked()
+            let done = evaluateCompletionLocked(isTurnOrGenerationComplete: false)
+            lock.unlock()
+            return done
+        case .generationComplete, .turnComplete:
+            lock.lock()
+            sawCompletionSignal = true
+            let done = evaluateCompletionLocked(isTurnOrGenerationComplete: true)
+            hasActiveUnfinalizedSpeech = false
             lock.unlock()
             return done
         }
@@ -877,6 +1430,7 @@ private final class SessionTranscriptBox: @unchecked Sendable {
                 isFinal: true,
                 deletionGranularity: deletionGranularityProvider()
             )
+            lastInjectedLiveTarget = ""
             activeUtterancePrefix = ""
         } else {
             pendingEdit = nil
@@ -942,6 +1496,7 @@ private final class SessionTranscriptBox: @unchecked Sendable {
 
         pendingUninjectedInterim = nil
         lastLiveInjectionInstant = now
+        lastInjectedLiveTarget = targetText
         let edit = differ.update(
             target: targetText,
             isFinal: false,
@@ -965,6 +1520,7 @@ private final class SessionTranscriptBox: @unchecked Sendable {
         latestTranscript = ""
         pendingUninjectedInterim = nil
         sawFinalTranscript = true
+        hasActiveUnfinalizedSpeech = false
 
         if pasteboardFallback {
             lock.unlock()
@@ -998,6 +1554,7 @@ private final class SessionTranscriptBox: @unchecked Sendable {
         activeUtterancePrefix = ""
 
         lastLiveInjectionInstant = clock.now
+        lastInjectedLiveTarget = ""
         let edit = differ.update(
             target: targetText,
             isFinal: true,
@@ -1026,12 +1583,17 @@ private final class SessionTranscriptBox: @unchecked Sendable {
     private func evaluateCompletionAfterEvent() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return evaluateCompletionLocked()
+        return evaluateCompletionLocked(isTurnOrGenerationComplete: false)
     }
 
-    private func evaluateCompletionLocked() -> Bool {
+    private func evaluateCompletionLocked(isTurnOrGenerationComplete: Bool = false) -> Bool {
         let utteranceComplete = sawFinalTranscript && sawCompletionSignal
-        let postStreamEndDrainComplete = streamEndSent && sawCompletionSignal && hasCompletedUtterance && latestTranscript.isEmpty
+        let postStreamEndDrainComplete =
+            streamEndSent &&
+            isTurnOrGenerationComplete &&
+            hasCompletedUtterance &&
+            latestTranscript.isEmpty &&
+            !hasActiveUnfinalizedSpeech
         if streamEndSent && (utteranceComplete || postStreamEndDrainComplete) {
             hasCompletedUtterance = true
             return true
@@ -1044,6 +1606,7 @@ private final class SessionTranscriptBox: @unchecked Sendable {
             activeUtterancePrefix = ""
             sawFinalTranscript = false
             sawCompletionSignal = false
+            hasActiveUnfinalizedSpeech = false
         }
         return false
     }

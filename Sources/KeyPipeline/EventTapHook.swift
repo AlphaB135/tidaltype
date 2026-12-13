@@ -243,15 +243,48 @@ public final class CGEventTapHook: @unchecked Sendable {
     public let hotkeyRegistry: HotkeyRegistry
     public let secureInputChecker: any SecureInputChecking
     public let eventTag: Int64
-    public var onTapDisabledRecovered: (@Sendable () -> Void)?
+    private var _onTapDisabledRecovered: (@Sendable () -> Void)?
+    private var _onTapTerminated: (@Sendable () -> Void)?
+
+    public var onTapDisabledRecovered: (@Sendable () -> Void)? {
+        get {
+            stateCondition.lock()
+            defer { stateCondition.unlock() }
+            return _onTapDisabledRecovered
+        }
+        set {
+            stateCondition.lock()
+            _onTapDisabledRecovered = newValue
+            stateCondition.unlock()
+        }
+    }
+
+    public var onTapTerminated: (@Sendable () -> Void)? {
+        get {
+            stateCondition.lock()
+            defer { stateCondition.unlock() }
+            return _onTapTerminated
+        }
+        set {
+            stateCondition.lock()
+            _onTapTerminated = newValue
+            stateCondition.unlock()
+        }
+    }
 
     public var isActive: Bool {
         stateCondition.lock()
-        defer { stateCondition.unlock() }
+        let port: CFMachPort?
         if case .running = lifecycleState {
-            return true
+            port = machPort
+        } else {
+            port = nil
         }
-        return false
+        stateCondition.unlock()
+        guard let port else {
+            return false
+        }
+        return CFMachPortIsValid(port) && CGEvent.tapIsEnabled(tap: port)
     }
 
     public init(
@@ -300,8 +333,13 @@ public final class CGEventTapHook: @unchecked Sendable {
             stateCondition.lock()
             switch lifecycleState {
             case .running:
+                let port = machPort
                 stateCondition.unlock()
-                return true
+                if let port, CFMachPortIsValid(port), CGEvent.tapIsEnabled(tap: port) {
+                    return true
+                }
+                stop()
+                continue
 
             case let .starting(gen):
                 let deadline = Date(timeIntervalSinceNow: 2.0)
@@ -360,17 +398,7 @@ public final class CGEventTapHook: @unchecked Sendable {
 
     private func runTapThread(generation myGen: UInt64) {
         defer {
-            stateCondition.lock()
-            if lifecycleState == .starting(generation: myGen)
-                || lifecycleState == .running(generation: myGen)
-                || lifecycleState == .stopping(generation: myGen) {
-                self.machPort = nil
-                self.tapRunLoop = nil
-                self.tapThread = nil
-                self.lifecycleState = .stopped
-                stateCondition.broadcast()
-            }
-            stateCondition.unlock()
+            completeRunTapThread(generation: myGen)
         }
 
         stateCondition.lock()
@@ -423,6 +451,12 @@ public final class CGEventTapHook: @unchecked Sendable {
 
         CFRunLoopAddSource(runLoop, source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
+        guard CFMachPortIsValid(port) && CGEvent.tapIsEnabled(tap: port) else {
+            stateCondition.unlock()
+            CFRunLoopRemoveSource(runLoop, source, .commonModes)
+            CFMachPortInvalidate(port)
+            return
+        }
         self.machPort = port
         self.tapRunLoop = runLoop
         self.lifecycleState = .running(generation: myGen)
@@ -433,6 +467,30 @@ public final class CGEventTapHook: @unchecked Sendable {
 
         CFRunLoopRemoveSource(runLoop, source, .commonModes)
         CFMachPortInvalidate(port)
+    }
+
+    internal func completeRunTapThread(generation myGen: UInt64) {
+        var terminatedCallback: (@Sendable () -> Void)?
+        stateCondition.lock()
+        let exitedWhileRunning = (lifecycleState == .running(generation: myGen))
+        if lifecycleState == .starting(generation: myGen)
+            || lifecycleState == .running(generation: myGen)
+            || lifecycleState == .stopping(generation: myGen) {
+            self.machPort = nil
+            self.tapRunLoop = nil
+            self.tapThread = nil
+            self.lifecycleState = .stopped
+            if exitedWhileRunning {
+                terminatedCallback = _onTapTerminated
+            }
+            stateCondition.broadcast()
+        }
+        stateCondition.unlock()
+        if let terminatedCallback {
+            recoveryCallbackQueue.async {
+                terminatedCallback()
+            }
+        }
     }
 
     public func stop() {
@@ -480,21 +538,95 @@ public final class CGEventTapHook: @unchecked Sendable {
         }
     }
 
+    internal func handleTapDisabled(
+        type: CGEventType,
+        timestampNanos: UInt64,
+        reenablePort: (CFMachPort?) -> Bool,
+        invalidateAndStop: (CFMachPort?, CFRunLoop?) -> Void
+    ) -> Bool {
+        stateCondition.lock()
+        let runningGen: UInt64?
+        let port: CFMachPort?
+        let loop: CFRunLoop?
+        if case let .running(gen) = lifecycleState {
+            runningGen = gen
+            port = machPort
+            loop = tapRunLoop
+        } else {
+            runningGen = nil
+            port = nil
+            loop = nil
+        }
+        stateCondition.unlock()
+
+        guard let gen = runningGen else {
+            return false
+        }
+
+        let reenabled = reenablePort(port)
+
+        stateCondition.lock()
+        let stillRunning = (lifecycleState == .running(generation: gen))
+        stateCondition.unlock()
+        guard stillRunning else {
+            return false
+        }
+
+        if !reenabled {
+            invalidateSecureProbeCache()
+            hotkeyRegistry.cancelPushToTalkIfActive()
+            let drained = recoveryCoordinator.drainAndReset()
+            wakeSignal.enqueue(.tapReset)
+            if !drained.isEmpty {
+                wakeSignal.enqueue(.replayEvents(drained, resetBufferFirst: true))
+            }
+            invalidateAndStop(port, loop)
+            return false
+        }
+
+        _ = processTapCGEvent(
+            type: type,
+            keyCode: 0,
+            flags: [],
+            isRepeat: false,
+            userData: 0,
+            timestampNanos: timestampNanos
+        )
+        return true
+    }
+
+    internal func setRunningStateForTesting(generation: UInt64) {
+        stateCondition.lock()
+        lifecycleGeneration = generation
+        lifecycleState = .running(generation: generation)
+        stateCondition.unlock()
+    }
+
+    internal func setStoppingStateForTesting(generation: UInt64) {
+        stateCondition.lock()
+        lifecycleGeneration = generation
+        lifecycleState = .stopping(generation: generation)
+        stateCondition.unlock()
+    }
+
     private func handleCGEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            stateCondition.lock()
-            let port = machPort
-            stateCondition.unlock()
-            if let port {
-                CGEvent.tapEnable(tap: port, enable: true)
-            }
-            _ = processTapCGEvent(
+            _ = handleTapDisabled(
                 type: type,
-                keyCode: 0,
-                flags: [],
-                isRepeat: false,
-                userData: 0,
-                timestampNanos: UInt64(event.timestamp)
+                timestampNanos: UInt64(event.timestamp),
+                reenablePort: { port in
+                    guard let port else { return false }
+                    CGEvent.tapEnable(tap: port, enable: true)
+                    return CFMachPortIsValid(port) && CGEvent.tapIsEnabled(tap: port)
+                },
+                invalidateAndStop: { port, loop in
+                    if let port {
+                        CFMachPortInvalidate(port)
+                    }
+                    if let loop {
+                        CFRunLoopStop(loop)
+                    }
+                }
             )
             return Unmanaged.passUnretained(event)
         }

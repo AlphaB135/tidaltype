@@ -185,6 +185,15 @@ public enum VoiceHUDPlacement {
         }
     }
 
+    public static func shouldRefreshAnchor(
+        isVisible: Bool,
+        hasCachedMouse: Bool,
+        wasErrorHUD: Bool,
+        nextState: VoiceSessionState
+    ) -> Bool {
+        !isVisible || !hasCachedMouse || wasErrorHUD || nextState == .connecting
+    }
+
     public static func computeFrame(
         hudSize: CGSize,
         caretAppKitRect: CGRect?,

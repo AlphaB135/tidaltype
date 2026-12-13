@@ -21,6 +21,7 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
     private var voiceHUDController: VoiceHUDController?
     private var cancellables: Set<AnyCancellable> = []
     private var startupErrorMessage: String?
+    private var isMenuRefreshScheduled = false
 
     private var statusSummaryItem: NSMenuItem?
     private var languageItem: NSMenuItem?
@@ -68,7 +69,9 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
             NSUpdateDynamicServices()
 
             coordinator.start()
-            self.voiceHUDController = VoiceHUDController()
+            self.voiceHUDController = VoiceHUDController(onErrorAutoDismissed: { [weak coordinator] in
+                coordinator?.clearVoiceErrorIfNeeded()
+            })
             bindCoordinatorState(coordinator)
         } catch {
             self.startupErrorMessage = SecretScrubber.scrub(error.localizedDescription)
@@ -94,10 +97,16 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
 
     private func bindCoordinatorState(_ coordinator: AppCoordinator) {
         coordinator.objectWillChange
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                Task { @MainActor in
-                    self?.refreshMenuState()
+                guard let self else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self.scheduleMenuRefresh()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.scheduleMenuRefresh()
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -109,6 +118,16 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
                 self?.voiceHUDController?.update(for: newState)
             }
             .store(in: &cancellables)
+    }
+
+    private func scheduleMenuRefresh() {
+        guard !isMenuRefreshScheduled else { return }
+        isMenuRefreshScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isMenuRefreshScheduled = false
+            self.refreshMenuState()
+        }
     }
 
     private func setupStatusItem() {
@@ -202,9 +221,10 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
     func menuWillOpen(_ menu: NSMenu) {
         _ = menu
         guard let coordinator else { return }
+        coordinator.clearVoiceErrorIfNeeded()
         coordinator.refreshStatus()
         if coordinator.accessibilityGranted && !coordinator.isEventTapActive {
-            coordinator.restartPipeline()
+            _ = coordinator.recoverEventTapIfNeeded()
         }
         refreshMenuState()
     }

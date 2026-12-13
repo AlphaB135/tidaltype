@@ -20,7 +20,20 @@ public struct SystemMicrophonePermissionChecker: MicrophonePermissionChecking {
 
 public protocol AudioCaptureProviding: Sendable {
     func startCapture(onFrame: @escaping @Sendable (Data) -> Void) throws
+    func startCapture(
+        onFrame: @escaping @Sendable (Data) -> Void,
+        onError: (@Sendable (AudioCaptureError) -> Void)?
+    ) throws
     func stopCapture() -> Data?
+}
+
+public extension AudioCaptureProviding {
+    func startCapture(
+        onFrame: @escaping @Sendable (Data) -> Void,
+        onError: (@Sendable (AudioCaptureError) -> Void)?
+    ) throws {
+        try startCapture(onFrame: onFrame)
+    }
 }
 
 public enum AudioCaptureError: Error, Equatable, Sendable {
@@ -97,17 +110,101 @@ public struct PCMChunkAccumulator: Sendable {
     }
 }
 
+internal protocol AudioEngineDriver: AnyObject, Sendable {
+    var notificationObject: AnyObject { get }
+    func inputOutputFormat() -> AVAudioFormat
+    func installInputTap(
+        bufferSize: AVAudioFrameCount,
+        format: AVAudioFormat,
+        block: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void
+    )
+    func removeInputTap()
+    func prepare()
+    func start() throws
+    func stop()
+}
+
+private final class SystemAVAudioEngineDriver: AudioEngineDriver, @unchecked Sendable {
+    private let audioEngine = AVAudioEngine()
+
+    var notificationObject: AnyObject { audioEngine }
+
+    func inputOutputFormat() -> AVAudioFormat {
+        audioEngine.inputNode.outputFormat(forBus: 0)
+    }
+
+    func installInputTap(
+        bufferSize: AVAudioFrameCount,
+        format: AVAudioFormat,
+        block: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void
+    ) {
+        audioEngine.inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: format, block: block)
+    }
+
+    func removeInputTap() {
+        audioEngine.inputNode.removeTap(onBus: 0)
+    }
+
+    func prepare() {
+        audioEngine.prepare()
+    }
+
+    func start() throws {
+        try audioEngine.start()
+    }
+
+    func stop() {
+        audioEngine.stop()
+    }
+}
+
 public final class AVAudioCaptureEngine: AudioCaptureProviding, @unchecked Sendable {
     public static let targetSampleRate: Double = 16_000.0
     public static let frameByteCount: Int = 3_200 // 100 ms @ 16 kHz PCM16 LE mono
 
-    private let lock = NSLock()
-    private var engine: AVAudioEngine?
+    private let engineLock = NSLock()
+    private let stateLock = NSLock()
+    private let notificationCenter: NotificationCenter
+    private let reconfigurationQueue: OperationQueue
+    private let driverFactory: @Sendable () -> any AudioEngineDriver
+
+    private var activeDriver: (any AudioEngineDriver)?
+    private var configurationObserver: (any NSObjectProtocol)?
+    private var captureGeneration: UInt64 = 0
+
     private var chunker = PCMChunkAccumulator(frameByteCount: AVAudioCaptureEngine.frameByteCount)
     private var frameHandler: (@Sendable (Data) -> Void)?
+    private var errorHandler: (@Sendable (AudioCaptureError) -> Void)?
     private var isCapturing = false
+    private var activeTapGeneration: UInt64 = 0
 
-    public init() {}
+    public init() {
+        let queue = OperationQueue()
+        queue.name = "com.tidaltype.voicekit.audio-config-change"
+        queue.maxConcurrentOperationCount = 1
+        self.notificationCenter = .default
+        self.reconfigurationQueue = queue
+        self.driverFactory = { SystemAVAudioEngineDriver() }
+    }
+
+    internal init(
+        notificationCenter: NotificationCenter = .default,
+        reconfigurationQueue: OperationQueue? = nil,
+        driverFactory: @escaping @Sendable () -> any AudioEngineDriver
+    ) {
+        let queue: OperationQueue
+        if let reconfigurationQueue {
+            queue = reconfigurationQueue
+        } else {
+            let serialQueue = OperationQueue()
+            serialQueue.name = "com.tidaltype.voicekit.audio-config-change"
+            serialQueue.maxConcurrentOperationCount = 1
+            queue = serialQueue
+        }
+        self.notificationCenter = notificationCenter
+        self.reconfigurationQueue = queue
+        self.driverFactory = driverFactory
+    }
 
     deinit {
         _ = stopCapture()
@@ -170,11 +267,20 @@ public final class AVAudioCaptureEngine: AudioCaptureProviding, @unchecked Senda
     }
 
     public func startCapture(onFrame: @escaping @Sendable (Data) -> Void) throws {
-        _ = stopCapture()
+        try startCapture(onFrame: onFrame, onError: nil)
+    }
 
-        let audioEngine = AVAudioEngine()
-        let inputNode = audioEngine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
+    public func startCapture(
+        onFrame: @escaping @Sendable (Data) -> Void,
+        onError: (@Sendable (AudioCaptureError) -> Void)?
+    ) throws {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+
+        _ = stopCaptureLocked()
+
+        let driver = driverFactory()
+        let inputFormat = driver.inputOutputFormat()
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw AudioCaptureError.invalidInputFormat
         }
@@ -184,71 +290,203 @@ public final class AVAudioCaptureEngine: AudioCaptureProviding, @unchecked Senda
             throw AudioCaptureError.converterCreationFailed
         }
 
-        lock.lock()
-        chunker = PCMChunkAccumulator(frameByteCount: Self.frameByteCount)
-        frameHandler = onFrame
-        engine = audioEngine
-        isCapturing = true
-        lock.unlock()
+        captureGeneration &+= 1
+        let expectedGeneration = captureGeneration
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
+        let tapGen: UInt64 = stateLock.withLock {
+            chunker = PCMChunkAccumulator(frameByteCount: Self.frameByteCount)
+            frameHandler = onFrame
+            errorHandler = onError
+            isCapturing = true
+            activeTapGeneration &+= 1
+            return activeTapGeneration
+        }
+        activeDriver = driver
+
+        driver.installInputTap(bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
+            guard self.isTapActive(tapGen) else { return }
             guard let chunk = Self.convertPCMBuffer(buffer, converter: converter, targetFormat: targetFormat) else {
                 return
             }
-            self.appendConvertedPCMBytes(chunk)
+            self.appendConvertedPCMBytes(chunk, expectedTapGeneration: tapGen)
         }
 
-        audioEngine.prepare()
+        let observer = notificationCenter.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: driver.notificationObject,
+            queue: reconfigurationQueue
+        ) { [weak self] _ in
+            self?.handleConfigurationChange(expectedGeneration: expectedGeneration)
+        }
+        configurationObserver = observer
+
+        driver.prepare()
         do {
-            try audioEngine.start()
+            try driver.start()
         } catch {
-            inputNode.removeTap(onBus: 0)
-            audioEngine.stop()
-            lock.lock()
-            engine = nil
-            frameHandler = nil
-            chunker = PCMChunkAccumulator(frameByteCount: Self.frameByteCount)
-            isCapturing = false
-            lock.unlock()
+            notificationCenter.removeObserver(observer)
+            configurationObserver = nil
+            driver.removeInputTap()
+            driver.stop()
+            activeDriver = nil
+            captureGeneration &+= 1
+            stateLock.withLock {
+                frameHandler = nil
+                errorHandler = nil
+                chunker = PCMChunkAccumulator(frameByteCount: Self.frameByteCount)
+                isCapturing = false
+                activeTapGeneration &+= 1
+            }
             throw AudioCaptureError.engineStartFailed(error.localizedDescription)
         }
     }
 
     public func stopCapture() -> Data? {
-        lock.lock()
-        let activeEngine = engine
-        let wasCapturing = isCapturing
-        engine = nil
-        frameHandler = nil
-        isCapturing = false
-        let remainder = chunker.flushEvenAligned()
-        lock.unlock()
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        return stopCaptureLocked()
+    }
 
-        if let activeEngine {
+    public func appendConvertedPCMBytes(_ bytes: Data) {
+        appendConvertedPCMBytes(bytes, expectedTapGeneration: nil)
+    }
+
+    private func stopCaptureLocked() -> Data? {
+        if let observer = configurationObserver {
+            notificationCenter.removeObserver(observer)
+            configurationObserver = nil
+        }
+        let driverToStop = activeDriver
+        activeDriver = nil
+        captureGeneration &+= 1
+
+        let (wasCapturing, remainder) = stateLock.withLock { () -> (Bool, Data?) in
+            let prev = isCapturing
+            frameHandler = nil
+            errorHandler = nil
+            isCapturing = false
+            activeTapGeneration &+= 1
+            let flushed = chunker.flushEvenAligned()
+            return (prev, flushed)
+        }
+
+        if let driverToStop {
             if wasCapturing {
-                activeEngine.inputNode.removeTap(onBus: 0)
+                driverToStop.removeInputTap()
             }
-            activeEngine.stop()
+            driverToStop.stop()
         }
 
         return remainder
     }
 
-    public func appendConvertedPCMBytes(_ bytes: Data) {
+    private func handleConfigurationChange(expectedGeneration: UInt64) {
+        var surfacedError: (AudioCaptureError, (@Sendable (AudioCaptureError) -> Void)?)?
+
+        engineLock.lock()
+        guard captureGeneration == expectedGeneration, let driver = activeDriver else {
+            engineLock.unlock()
+            return
+        }
+        let currentlyCapturing = stateLock.withLock { isCapturing }
+        guard currentlyCapturing else {
+            engineLock.unlock()
+            return
+        }
+
+        driver.removeInputTap()
+        driver.stop()
+
+        let inputFormat = driver.inputOutputFormat()
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            let handler = teardownFailedCaptureLocked(driver: driver)
+            surfacedError = (.invalidInputFormat, handler)
+            engineLock.unlock()
+            surfacedError?.1?(surfacedError!.0)
+            return
+        }
+
+        let targetFormat = Self.makeTargetFormat()
+        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            let handler = teardownFailedCaptureLocked(driver: driver)
+            surfacedError = (.converterCreationFailed, handler)
+            engineLock.unlock()
+            surfacedError?.1?(surfacedError!.0)
+            return
+        }
+
+        let tapGen: UInt64 = stateLock.withLock {
+            activeTapGeneration &+= 1
+            return activeTapGeneration
+        }
+
+        driver.installInputTap(bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
+            guard let self else { return }
+            guard self.isTapActive(tapGen) else { return }
+            guard let chunk = Self.convertPCMBuffer(buffer, converter: converter, targetFormat: targetFormat) else {
+                return
+            }
+            self.appendConvertedPCMBytes(chunk, expectedTapGeneration: tapGen)
+        }
+
+        driver.prepare()
+        do {
+            try driver.start()
+        } catch {
+            driver.removeInputTap()
+            driver.stop()
+            let handler = teardownFailedCaptureLocked(driver: driver)
+            surfacedError = (.engineStartFailed(error.localizedDescription), handler)
+        }
+        engineLock.unlock()
+
+        if let (captureError, handler) = surfacedError {
+            handler?(captureError)
+        }
+    }
+
+    private func teardownFailedCaptureLocked(driver: any AudioEngineDriver) -> (@Sendable (AudioCaptureError) -> Void)? {
+        if let observer = configurationObserver {
+            notificationCenter.removeObserver(observer)
+            configurationObserver = nil
+        }
+        if activeDriver === driver {
+            activeDriver = nil
+        }
+        captureGeneration &+= 1
+        return stateLock.withLock {
+            let handler = errorHandler
+            frameHandler = nil
+            errorHandler = nil
+            isCapturing = false
+            activeTapGeneration &+= 1
+            return handler
+        }
+    }
+
+    private func isTapActive(_ tapGen: UInt64) -> Bool {
+        stateLock.withLock { isCapturing && activeTapGeneration == tapGen }
+    }
+
+    private func appendConvertedPCMBytes(_ bytes: Data, expectedTapGeneration: UInt64?) {
         guard !bytes.isEmpty else { return }
 
         let emitted: [Data]
         let handler: (@Sendable (Data) -> Void)?
 
-        lock.lock()
+        stateLock.lock()
         guard isCapturing else {
-            lock.unlock()
+            stateLock.unlock()
+            return
+        }
+        if let expectedTapGeneration, activeTapGeneration != expectedTapGeneration {
+            stateLock.unlock()
             return
         }
         handler = frameHandler
         emitted = chunker.append(bytes)
-        lock.unlock()
+        stateLock.unlock()
 
         if let handler {
             for frame in emitted {

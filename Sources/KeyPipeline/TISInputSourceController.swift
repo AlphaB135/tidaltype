@@ -43,6 +43,7 @@ public extension TISSystemBackend {
 
 private final class TISNotificationObserverToken: @unchecked Sendable {
     let handler: @Sendable () -> Void
+    var isRemoved = false
 
     init(handler: @escaping @Sendable () -> Void) {
         self.handler = handler
@@ -116,6 +117,8 @@ public final class SystemTISBackend: TISSystemBackend, @unchecked Sendable {
     public func stopObservingSourceChanges(_ token: AnyObject) {
         guard let box = token as? TISNotificationObserverToken else { return }
         runOnMainSync {
+            guard !box.isRemoved else { return }
+            box.isRemoved = true
             let observerPtr = Unmanaged.passUnretained(box).toOpaque()
             CFNotificationCenterRemoveObserver(
                 CFNotificationCenterGetDistributedCenter(),
@@ -133,22 +136,21 @@ public final class SystemTISBackend: TISSystemBackend, @unchecked Sendable {
             let sourceID = Self.stringProperty(layoutSource, kTISPropertyInputSourceID) ?? ""
             let languages = Self.stringArrayProperty(layoutSource, kTISPropertyInputSourceLanguages)
             let primaryLang = languages.first
+            let descriptor = TISInputSourceDescriptor(
+                sourceID: sourceID,
+                primaryLanguage: primaryLang,
+                isSelectCapable: true,
+                isEnabled: true
+            )
             let resolvedLanguage = language
-                ?? TISInputSourceController.classifyLanguage(
-                    TISInputSourceDescriptor(
-                        sourceID: sourceID,
-                        primaryLanguage: primaryLang,
-                        isSelectCapable: true,
-                        isEnabled: true
-                    )
-                )
+                ?? TISInputSourceController.classifyLanguage(descriptor)
                 ?? .english
 
             let layoutID: KeyboardLayoutID
             switch sourceID {
             case "com.apple.keylayout.Thai-PattaChote":
                 layoutID = .thaiPattachote
-            case "com.apple.keylayout.Dvorak":
+            case "com.apple.keylayout.Dvorak", "com.apple.keylayout.DVORAK-QWERTYCMD":
                 layoutID = .dvorak
             default:
                 layoutID = (resolvedLanguage == .thai) ? .thaiKedmanee : .usQwerty
@@ -225,12 +227,17 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
     private var latestWorkerRequestID: UInt64 = 0
     private var pendingWorkerRequestID: UInt64?
     private var cachedSources: [TISInputSourceDescriptor] = []
+    private var _preferredThaiLayout: KeyboardLayoutID = .thaiKedmanee
+    private var _preferredEnglishLayout: KeyboardLayoutID = .usQwerty
+    private var hasExplicitThaiLayout = false
+    private var hasExplicitEnglishLayout = false
     private var recentSelfSwitches: [Language: ContinuousClock.Instant] = [:]
     private var observerToken: AnyObject?
     private var activeSessions: Set<UUID> = []
 
     private var _onExternalLanguageChange: (@Sendable (Language?) -> Void)?
     private var _onLayoutSnapshotChanged: (@Sendable (KeyboardLayoutSnapshot) -> Void)?
+    private var _onPreferredLayoutsChanged: (@Sendable (KeyboardLayoutID, KeyboardLayoutID) -> Void)?
 
     public var onExternalLanguageChange: (@Sendable (Language?) -> Void)? {
         get {
@@ -256,6 +263,25 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
             _onLayoutSnapshotChanged = newValue
             lock.unlock()
         }
+    }
+
+    public var onPreferredLayoutsChanged: (@Sendable (KeyboardLayoutID, KeyboardLayoutID) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onPreferredLayoutsChanged
+        }
+        set {
+            lock.lock()
+            _onPreferredLayoutsChanged = newValue
+            lock.unlock()
+        }
+    }
+
+    public func preferredLayouts() -> (thai: KeyboardLayoutID, english: KeyboardLayoutID) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (thai: _preferredThaiLayout, english: _preferredEnglishLayout)
     }
 
     public init(
@@ -288,6 +314,8 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
                 let sources = backend.enabledSelectableSources()
                 let initialDesc = backend.currentSourceDescriptor()
                 let initialLang = initialDesc.flatMap { Self.classifyLanguage($0) }
+                var layoutsUpdate: (thai: KeyboardLayoutID, english: KeyboardLayoutID)?
+                var preferredLayoutsCb: (@Sendable (KeyboardLayoutID, KeyboardLayoutID) -> Void)?
                 lock.lock()
                 if activeSessions.contains(sessionID) && !hasCachedLanguage {
                     cachedSources = sources
@@ -295,8 +323,14 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
                     confirmedLanguage = initialLang
                     hasCachedLanguage = true
                     cacheGeneration &+= 1
+                    let synced = syncPreferredLayoutsLocked(sources: sources, activeDescriptor: initialDesc)
+                    layoutsUpdate = (synced.thai, synced.english)
+                    preferredLayoutsCb = _onPreferredLayoutsChanged
                 }
                 lock.unlock()
+                if let layoutsUpdate {
+                    preferredLayoutsCb?(layoutsUpdate.thai, layoutsUpdate.english)
+                }
             }
             return
         }
@@ -335,16 +369,24 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
             lock.unlock()
             return
         }
+        let syncedLayouts: (changed: Bool, thai: KeyboardLayoutID, english: KeyboardLayoutID)
         if installedToken || !hasCachedLanguage {
             cachedSources = sources
             cachedLanguage = initialLang
             confirmedLanguage = initialLang
             hasCachedLanguage = true
             cacheGeneration &+= 1
+            syncedLayouts = syncPreferredLayoutsLocked(sources: sources, activeDescriptor: initialDesc)
+        } else {
+            syncedLayouts = (false, _preferredThaiLayout, _preferredEnglishLayout)
         }
         let layoutCb = _onLayoutSnapshotChanged
+        let preferredLayoutsCb = _onPreferredLayoutsChanged
         lock.unlock()
 
+        if installedToken || syncedLayouts.changed {
+            preferredLayoutsCb?(syncedLayouts.thai, syncedLayouts.english)
+        }
         if installedToken,
            let initialLang,
            let snap = backend.currentKeyboardLayoutSnapshot(language: initialLang) {
@@ -360,6 +402,8 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         hasCachedLanguage = false
         cachedLanguage = nil
         confirmedLanguage = nil
+        hasExplicitThaiLayout = false
+        hasExplicitEnglishLayout = false
         recentSelfSwitches.removeAll()
         cacheGeneration &+= 1
         latestWorkerRequestID &+= 1
@@ -383,6 +427,8 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         hasCachedLanguage = false
         cachedLanguage = nil
         confirmedLanguage = nil
+        hasExplicitThaiLayout = false
+        hasExplicitEnglishLayout = false
         recentSelfSwitches.removeAll()
         cacheGeneration &+= 1
         latestWorkerRequestID &+= 1
@@ -419,7 +465,12 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         confirmedLanguage = lang
         hasCachedLanguage = true
         cacheGeneration &+= 1
+        let synced = syncPreferredLayoutsLocked(activeDescriptor: desc)
+        let preferredLayoutsCb = _onPreferredLayoutsChanged
         lock.unlock()
+        if synced.changed {
+            preferredLayoutsCb?(synced.thai, synced.english)
+        }
         return lang
     }
 
@@ -427,7 +478,12 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         let sources = backend.enabledSelectableSources()
         lock.lock()
         cachedSources = sources
+        let seeded = syncPreferredLayoutsLocked(sources: sources)
+        let seededCb = _onPreferredLayoutsChanged
         lock.unlock()
+        if seeded.changed {
+            seededCb?(seeded.thai, seeded.english)
+        }
         guard let target = Self.preferredSource(for: language, from: sources) else {
             throw InputSourceError.missingInputSource(language)
         }
@@ -440,12 +496,17 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
             confirmedLanguage = currentLang
             hasCachedLanguage = true
             cacheGeneration &+= 1
+            let syncedCurrent = syncPreferredLayoutsLocked(activeDescriptor: currentDesc)
+            let currentLayoutsCb = _onPreferredLayoutsChanged
             if alreadySelected {
                 latestWorkerRequestID &+= 1
                 pendingWorkerRequestID = nil
                 lock.broadcast()
             }
             lock.unlock()
+            if syncedCurrent.changed {
+                currentLayoutsCb?(syncedCurrent.thai, syncedCurrent.english)
+            }
             if alreadySelected {
                 return
             }
@@ -494,13 +555,18 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         confirmedLanguage = language
         hasCachedLanguage = true
         cacheGeneration &+= 1
+        let syncedTarget = syncPreferredLayoutsLocked(activeDescriptor: target)
         if pendingWorkerRequestID == syncRequestID {
             pendingWorkerRequestID = nil
             lock.broadcast()
         }
         let layoutCb = _onLayoutSnapshotChanged
+        let preferredLayoutsCb = _onPreferredLayoutsChanged
         lock.unlock()
 
+        if syncedTarget.changed {
+            preferredLayoutsCb?(syncedTarget.thai, syncedTarget.english)
+        }
         if let snap = backend.currentKeyboardLayoutSnapshot(language: language) {
             layoutCb?(snap)
         }
@@ -530,10 +596,8 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         lock.unlock()
 
         let resolvedTargetID: String?
-        if !knownSources.isEmpty {
-            guard let target = Self.preferredSource(for: language, from: knownSources) else {
-                throw InputSourceError.missingInputSource(language)
-            }
+        if !knownSources.isEmpty,
+           let target = Self.preferredSource(for: language, from: knownSources) {
             resolvedTargetID = target.sourceID
         } else {
             resolvedTargetID = nil
@@ -583,9 +647,11 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
                 return
             }
 
+            let targetDescriptor: TISInputSourceDescriptor?
             let targetID: String
             if let resolvedTargetID {
                 targetID = resolvedTargetID
+                targetDescriptor = knownSources.first(where: { $0.sourceID == resolvedTargetID })
             } else {
                 let loadedSources = self.backend.enabledSelectableSources()
                 self.lock.lock()
@@ -594,7 +660,12 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
                     return
                 }
                 self.cachedSources = loadedSources
+                let syncedLoaded = self.syncPreferredLayoutsLocked(sources: loadedSources)
+                let loadedLayoutsCb = self._onPreferredLayoutsChanged
                 self.lock.unlock()
+                if syncedLoaded.changed {
+                    loadedLayoutsCb?(syncedLoaded.thai, syncedLoaded.english)
+                }
                 guard let target = Self.preferredSource(for: language, from: loadedSources) else {
                     self.restoreAfterWorkerFailure(
                         requestID: requestID,
@@ -604,28 +675,78 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
                     return
                 }
                 targetID = target.sourceID
+                targetDescriptor = target
             }
 
-            do {
-                try self.backend.selectSource(withID: targetID)
+            func finishWorkerSwitchSuccess(selectedDescriptor: TISInputSourceDescriptor?) {
                 self.lock.lock()
+                var syncedSelected: (changed: Bool, thai: KeyboardLayoutID, english: KeyboardLayoutID) = (
+                    false,
+                    self._preferredThaiLayout,
+                    self._preferredEnglishLayout
+                )
                 if self.latestWorkerRequestID == requestID {
                     self.confirmedLanguage = language
                     self.cachedLanguage = language
                     self.hasCachedLanguage = true
                     self.cacheGeneration &+= 1
+                    syncedSelected = self.syncPreferredLayoutsLocked(activeDescriptor: selectedDescriptor)
                 }
                 let layoutCb = self._onLayoutSnapshotChanged
+                let preferredLayoutsCb = self._onPreferredLayoutsChanged
                 self.lock.unlock()
+                if syncedSelected.changed {
+                    preferredLayoutsCb?(syncedSelected.thai, syncedSelected.english)
+                }
                 if let snap = self.backend.currentKeyboardLayoutSnapshot(language: language) {
                     layoutCb?(snap)
                 }
+            }
+
+            do {
+                try self.backend.selectSource(withID: targetID)
+                finishWorkerSwitchSuccess(selectedDescriptor: targetDescriptor)
             } catch {
-                self.restoreAfterWorkerFailure(
-                    requestID: requestID,
-                    targetLanguage: language,
-                    queryLiveSource: true
-                )
+                var recovered = false
+                if resolvedTargetID != nil {
+                    let reloadedSources = self.backend.enabledSelectableSources()
+                    self.lock.lock()
+                    let stillCurrent = (self.latestWorkerRequestID == requestID)
+                    var syncedReload: (changed: Bool, thai: KeyboardLayoutID, english: KeyboardLayoutID) = (
+                        false,
+                        self._preferredThaiLayout,
+                        self._preferredEnglishLayout
+                    )
+                    if stillCurrent {
+                        self.cachedSources = reloadedSources
+                        syncedReload = self.syncPreferredLayoutsLocked(sources: reloadedSources)
+                    }
+                    let reloadLayoutsCb = self._onPreferredLayoutsChanged
+                    self.lock.unlock()
+                    if syncedReload.changed {
+                        reloadLayoutsCb?(syncedReload.thai, syncedReload.english)
+                    }
+                    if stillCurrent,
+                       !isCancelled(),
+                       let freshTarget = Self.preferredSource(for: language, from: reloadedSources),
+                       freshTarget.sourceID != targetID {
+                        do {
+                            try self.backend.selectSource(withID: freshTarget.sourceID)
+                            finishWorkerSwitchSuccess(selectedDescriptor: freshTarget)
+                            recovered = true
+                        } catch {
+                            // Fall through to restoreAfterWorkerFailure below.
+                        }
+                    }
+                }
+                if !recovered {
+                    self.restoreAfterWorkerFailure(
+                        requestID: requestID,
+                        targetLanguage: language,
+                        queryLiveSource: true,
+                        reloadSources: (resolvedTargetID == nil)
+                    )
+                }
             }
         }
     }
@@ -633,8 +754,12 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
     private func restoreAfterWorkerFailure(
         requestID: UInt64,
         targetLanguage: Language,
-        queryLiveSource: Bool
+        queryLiveSource: Bool,
+        reloadSources: Bool = false
     ) {
+        let reloadedSources: [TISInputSourceDescriptor]? = reloadSources
+            ? backend.enabledSelectableSources()
+            : nil
         let liveDesc: TISInputSourceDescriptor? = queryLiveSource
             ? backend.currentSourceDescriptor()
             : nil
@@ -647,6 +772,9 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
             return
         }
         recentSelfSwitches.removeValue(forKey: targetLanguage)
+        if let reloadedSources {
+            cachedSources = reloadedSources
+        }
         if hasLiveDesc {
             confirmedLanguage = liveLanguage
             cachedLanguage = liveLanguage
@@ -654,8 +782,13 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         } else {
             cachedLanguage = confirmedLanguage
         }
+        let synced = syncPreferredLayoutsLocked(sources: reloadedSources, activeDescriptor: liveDesc)
+        let preferredLayoutsCb = _onPreferredLayoutsChanged
         cacheGeneration &+= 1
         lock.unlock()
+        if synced.changed {
+            preferredLayoutsCb?(synced.thai, synced.english)
+        }
     }
 
     private func clearPendingSelfSwitch(for language: Language) {
@@ -666,6 +799,14 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
 
     public func installedRequiredLanguages() -> (thai: Bool, english: Bool) {
         let sources = backend.enabledSelectableSources()
+        lock.lock()
+        cachedSources = sources
+        let synced = syncPreferredLayoutsLocked(sources: sources)
+        let preferredLayoutsCb = _onPreferredLayoutsChanged
+        lock.unlock()
+        if synced.changed {
+            preferredLayoutsCb?(synced.thai, synced.english)
+        }
         var hasThai = false
         var hasEnglish = false
         for source in sources {
@@ -757,10 +898,79 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         return pendingWorkerRequestID == nil
     }
 
+    private func syncPreferredLayoutsLocked(
+        sources: [TISInputSourceDescriptor]? = nil,
+        activeDescriptor: TISInputSourceDescriptor? = nil
+    ) -> (changed: Bool, thai: KeyboardLayoutID, english: KeyboardLayoutID) {
+        let oldThai = _preferredThaiLayout
+        let oldEnglish = _preferredEnglishLayout
+
+        if let sources, !sources.isEmpty {
+            let eligible = sources.filter { $0.isEnabled && $0.isSelectCapable }
+            let thaiLayouts = Set(
+                eligible
+                    .filter { Self.classifyLanguage($0) == .thai }
+                    .compactMap { Self.layoutID(for: $0) }
+            )
+            if !thaiLayouts.isEmpty && (!hasExplicitThaiLayout || !thaiLayouts.contains(_preferredThaiLayout)) {
+                if let seeded = Self.preferredSource(for: .thai, from: sources).flatMap({ Self.layoutID(for: $0) }) {
+                    _preferredThaiLayout = seeded
+                }
+            }
+
+            let englishLayouts = Set(
+                eligible
+                    .filter { Self.classifyLanguage($0) == .english }
+                    .compactMap { Self.layoutID(for: $0) }
+            )
+            if !englishLayouts.isEmpty && (!hasExplicitEnglishLayout || !englishLayouts.contains(_preferredEnglishLayout)) {
+                if let seeded = Self.preferredSource(for: .english, from: sources).flatMap({ Self.layoutID(for: $0) }) {
+                    _preferredEnglishLayout = seeded
+                }
+            }
+        }
+
+        if let activeDescriptor,
+           let activeLang = Self.classifyLanguage(activeDescriptor),
+           let activeLayout = Self.layoutID(for: activeDescriptor) {
+            switch activeLang {
+            case .thai:
+                _preferredThaiLayout = activeLayout
+                hasExplicitThaiLayout = true
+            case .english:
+                _preferredEnglishLayout = activeLayout
+                hasExplicitEnglishLayout = true
+            }
+        }
+
+        return (
+            changed: oldThai != _preferredThaiLayout || oldEnglish != _preferredEnglishLayout,
+            thai: _preferredThaiLayout,
+            english: _preferredEnglishLayout
+        )
+    }
+
     private func processInputSourceChangedNotification() {
+        let desc = backend.currentSourceDescriptor()
         let observed: Language?
-        if let desc = backend.currentSourceDescriptor() {
+        if let desc {
             observed = Self.classifyLanguage(desc)
+            lock.lock()
+            let knownContainsDesc = cachedSources.contains(where: { $0.sourceID == desc.sourceID })
+            lock.unlock()
+            let refreshedSources: [TISInputSourceDescriptor]? = knownContainsDesc
+                ? nil
+                : backend.enabledSelectableSources()
+            lock.lock()
+            if let refreshedSources {
+                cachedSources = refreshedSources
+            }
+            let synced = syncPreferredLayoutsLocked(sources: refreshedSources, activeDescriptor: desc)
+            let preferredLayoutsCb = _onPreferredLayoutsChanged
+            lock.unlock()
+            if synced.changed {
+                preferredLayoutsCb?(synced.thai, synced.english)
+            }
         } else {
             lock.lock()
             observed = cachedLanguage
@@ -771,6 +981,18 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
             layoutCb?(snap)
         }
         _ = handleObservedInputSourceChange(observed)
+    }
+
+    public static func layoutID(for descriptor: TISInputSourceDescriptor) -> KeyboardLayoutID? {
+        guard let lang = classifyLanguage(descriptor) else { return nil }
+        switch descriptor.sourceID {
+        case "com.apple.keylayout.Thai-PattaChote":
+            return .thaiPattachote
+        case "com.apple.keylayout.Dvorak", "com.apple.keylayout.DVORAK-QWERTYCMD":
+            return .dvorak
+        default:
+            return (lang == .thai) ? .thaiKedmanee : .usQwerty
+        }
     }
 
     public static func classifyLanguage(_ descriptor: TISInputSourceDescriptor) -> Language? {
@@ -787,6 +1009,7 @@ public final class TISInputSourceController: InputSourceControlling, @unchecked 
         if id == "com.apple.keylayout.US"
             || id == "com.apple.keylayout.ABC"
             || id == "com.apple.keylayout.Dvorak"
+            || id == "com.apple.keylayout.DVORAK-QWERTYCMD"
             || primary == "en"
             || primary?.hasPrefix("en-") == true {
             return .english

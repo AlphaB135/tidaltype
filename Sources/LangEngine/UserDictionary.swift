@@ -40,6 +40,38 @@ public final class UserDictionary: @unchecked Sendable {
         return true
     }
 
+    @discardableResult
+    public func learnWords(_ words: [String]) throws -> [String] {
+        guard !words.isEmpty else { return [] }
+
+        let normalizedCandidates = words.map(Self.normalize)
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        var nextSet = wordsSet
+        var added: [String] = []
+        added.reserveCapacity(normalizedCandidates.count)
+
+        for normalized in normalizedCandidates {
+            guard !normalized.isEmpty else { continue }
+            if nextSet.insert(normalized).inserted {
+                added.append(normalized)
+            }
+        }
+
+        guard !added.isEmpty else {
+            return []
+        }
+
+        var nextOrder = wordsOrder
+        nextOrder.append(contentsOf: added)
+        try persistLocked(words: nextOrder)
+        wordsSet = nextSet
+        wordsOrder = nextOrder
+        return added
+    }
+
     public func stageLearning(_ word: String) -> UUID {
         let normalized = Self.normalize(word)
         let token = UUID()

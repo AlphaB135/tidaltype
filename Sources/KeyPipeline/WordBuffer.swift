@@ -157,10 +157,13 @@ public struct SwitchableWordSnapshot: Equatable, Sendable {
 }
 
 public final class WordBuffer: @unchecked Sendable {
+    public static let defaultMaxBufferScalars = 128
+
     private let lock = NSLock()
     private var _rawScalars = String.UnicodeScalarView()
     private var _thaiScalars = String.UnicodeScalarView()
     private var _englishScalars = String.UnicodeScalarView()
+    private var _isOverflowed = false
     private var _lockedDirectionUntilBoundary = false
     private var _lockedFromLanguage: Language?
     private var _lockedToLanguage: Language?
@@ -179,17 +182,20 @@ public final class WordBuffer: @unchecked Sendable {
     public let englishFilter: TrieFilter
     public let decider: CorrectionDecider
     public let prefixWhitelist: Set<String>
+    public let maxBufferScalars: Int
 
     public init(
         thaiFilter: TrieFilter,
         englishFilter: TrieFilter,
         decider: CorrectionDecider = CorrectionDecider(),
-        prefixWhitelist: Set<String> = []
+        prefixWhitelist: Set<String> = [],
+        maxBufferScalars: Int = WordBuffer.defaultMaxBufferScalars
     ) {
         self.thaiFilter = thaiFilter
         self.englishFilter = englishFilter
         self.decider = decider
         self.prefixWhitelist = prefixWhitelist
+        self.maxBufferScalars = max(1, maxBufferScalars)
     }
 
     public var rawText: String {
@@ -246,6 +252,12 @@ public final class WordBuffer: @unchecked Sendable {
         return _rawScalars.count
     }
 
+    public var isOverflowed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isOverflowed
+    }
+
     public func reset() {
         lock.lock()
         defer { lock.unlock() }
@@ -289,6 +301,14 @@ public final class WordBuffer: @unchecked Sendable {
     public func append(raw: Unicode.Scalar, thai: Unicode.Scalar, english: Unicode.Scalar) {
         lock.lock()
         defer { lock.unlock() }
+        if _isOverflowed {
+            return
+        }
+        if _rawScalars.count >= maxBufferScalars {
+            resetLocked(precedingScalar: nil, clearSwitchableWord: true)
+            _isOverflowed = true
+            return
+        }
         appendLocked(raw: raw, thai: thai, english: english, currentLanguage: nil)
     }
 
@@ -303,7 +323,9 @@ public final class WordBuffer: @unchecked Sendable {
             translated: translated,
             currentLanguage: currentLanguage,
             correctionMode: correctionMode,
-            deletionGranularity: .unicodeScalar
+            deletionGranularity: .unicodeScalar,
+            thaiLayout: .thaiKedmanee,
+            englishLayout: .usQwerty
         )
     }
 
@@ -312,7 +334,9 @@ public final class WordBuffer: @unchecked Sendable {
         translated: TranslatedKey?,
         currentLanguage: Language,
         correctionMode: CorrectionMode,
-        deletionGranularity: DeletionGranularity
+        deletionGranularity: DeletionGranularity,
+        thaiLayout: KeyboardLayoutID = .thaiKedmanee,
+        englishLayout: KeyboardLayoutID = .usQwerty
     ) -> WordBufferOutcome {
         if event.kind == .keyUp || event.kind == .flagsChanged {
             return .none
@@ -331,6 +355,9 @@ public final class WordBuffer: @unchecked Sendable {
             return .none
 
         case .backspace:
+            if _isOverflowed {
+                return .none
+            }
             if _rawScalars.isEmpty {
                 _precedingScalar = nil
                 if var snap = _lastSwitchableWord, snap.trailingSpaceCount > 0 {
@@ -345,6 +372,10 @@ public final class WordBuffer: @unchecked Sendable {
             return .none
 
         case .space:
+            if _isOverflowed {
+                resetLocked(precedingScalar: " ", clearSwitchableWord: true)
+                return .none
+            }
             guard !_rawScalars.isEmpty else {
                 if var snap = _lastSwitchableWord {
                     snap.trailingSpaceCount += 1
@@ -468,6 +499,9 @@ public final class WordBuffer: @unchecked Sendable {
 
         case .text:
             _lastSwitchableWord = nil
+            if _isOverflowed {
+                return .none
+            }
             guard let translated else {
                 resetLocked(precedingScalar: nil)
                 return .none
@@ -516,6 +550,11 @@ public final class WordBuffer: @unchecked Sendable {
                     backspaceCount: bsCount,
                     atWordBoundary: false
                 )
+            }
+            if _rawScalars.count >= maxBufferScalars {
+                resetLocked(precedingScalar: nil, clearSwitchableWord: true)
+                _isOverflowed = true
+                return .none
             }
             appendLocked(
                 raw: translated.rawScalar,
@@ -569,7 +608,9 @@ public final class WordBuffer: @unchecked Sendable {
                     targetLanguage: target,
                     original: original,
                     replacement: replacement,
-                    preservedPrefix: preservedPrefix
+                    preservedPrefix: preservedPrefix,
+                    thaiLayout: thaiLayout,
+                    englishLayout: englishLayout
                 )
                 return .replace(
                     targetLanguage: target,
@@ -745,6 +786,7 @@ public final class WordBuffer: @unchecked Sendable {
         _rawScalars.removeAll(keepingCapacity: true)
         _thaiScalars.removeAll(keepingCapacity: true)
         _englishScalars.removeAll(keepingCapacity: true)
+        _isOverflowed = false
         _lockedDirectionUntilBoundary = false
         _lockedFromLanguage = nil
         _lockedToLanguage = nil
@@ -768,7 +810,9 @@ public final class WordBuffer: @unchecked Sendable {
         targetLanguage: Language,
         original: String,
         replacement: String,
-        preservedPrefix: String
+        preservedPrefix: String,
+        thaiLayout: KeyboardLayoutID,
+        englishLayout: KeyboardLayoutID
     ) {
         _rawScalars.removeAll(keepingCapacity: true)
         _thaiScalars.removeAll(keepingCapacity: true)
@@ -776,6 +820,14 @@ public final class WordBuffer: @unchecked Sendable {
         thaiFilter.reset()
         englishFilter.reset()
 
+        let replacementScalarCount = replacement.unicodeScalars.count
+        if replacementScalarCount > maxBufferScalars {
+            resetLocked(precedingScalar: nil, clearSwitchableWord: true)
+            _isOverflowed = true
+            return
+        }
+
+        _isOverflowed = false
         _lockedDirectionUntilBoundary = true
         _lockedFromLanguage = fromLanguage
         _lockedToLanguage = targetLanguage
@@ -783,7 +835,7 @@ public final class WordBuffer: @unchecked Sendable {
         _lockedRunReplacedText = replacement
         _lockedRunPreservedPrefix = preservedPrefix
         _lockedRunFromLanguage = fromLanguage
-        _lockedRunSeededScalarCount = replacement.unicodeScalars.count
+        _lockedRunSeededScalarCount = replacementScalarCount
 
         for (index, scalar) in replacement.unicodeScalars.enumerated() {
             _rawScalars.append(scalar)
@@ -795,11 +847,11 @@ public final class WordBuffer: @unchecked Sendable {
                 if index == 0 && (scalar == "\"" || scalar == "(" || scalar == "[") {
                     englishScalar = scalar
                 } else {
-                    englishScalar = mapper.map(scalar, from: .thaiKedmanee, to: .usQwerty) ?? scalar
+                    englishScalar = mapper.map(scalar, from: thaiLayout, to: englishLayout) ?? scalar
                 }
             case .english:
                 englishScalar = scalar
-                thaiScalar = mapper.map(scalar, from: .usQwerty, to: .thaiKedmanee) ?? scalar
+                thaiScalar = mapper.map(scalar, from: englishLayout, to: thaiLayout) ?? scalar
             }
             _thaiScalars.append(thaiScalar)
             _englishScalars.append(englishScalar)

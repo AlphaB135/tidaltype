@@ -41,11 +41,30 @@ public protocol KeyTranslating: Sendable {
     func updateLayoutSnapshot(_ snapshot: KeyboardLayoutSnapshot)
     func currentSnapshot() -> KeyboardLayoutSnapshot
     func translate(keyCode: UInt16, modifiers: KeyModifiers, currentLanguage: Language) -> TranslatedKey?
+    func updatePreferredLayouts(thai: KeyboardLayoutID?, english: KeyboardLayoutID?)
+    func preferredLayouts() -> (thai: KeyboardLayoutID, english: KeyboardLayoutID)
+}
+
+public extension KeyTranslating {
+    func updatePreferredLayouts(thai: KeyboardLayoutID?, english: KeyboardLayoutID?) {}
+
+    func preferredLayouts() -> (thai: KeyboardLayoutID, english: KeyboardLayoutID) {
+        switch currentSnapshot().layoutID {
+        case .dvorak:
+            return (.thaiKedmanee, .dvorak)
+        case .thaiPattachote:
+            return (.thaiPattachote, .usQwerty)
+        case .usQwerty, .thaiKedmanee:
+            return (.thaiKedmanee, .usQwerty)
+        }
+    }
 }
 
 public final class UCKeyTranslator: KeyTranslating, @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: KeyboardLayoutSnapshot
+    private var preferredThaiLayout: KeyboardLayoutID
+    private var preferredEnglishLayout: KeyboardLayoutID
     private let mapper: LayoutMapper
 
     public init(
@@ -58,13 +77,38 @@ public final class UCKeyTranslator: KeyTranslating, @unchecked Sendable {
         mapper: LayoutMapper = LayoutMapper()
     ) {
         self.snapshot = initialSnapshot
+        self.preferredThaiLayout = (initialSnapshot.layoutID == .thaiPattachote) ? .thaiPattachote : .thaiKedmanee
+        self.preferredEnglishLayout = (initialSnapshot.layoutID == .dvorak) ? .dvorak : .usQwerty
         self.mapper = mapper
     }
 
     public func updateLayoutSnapshot(_ snapshot: KeyboardLayoutSnapshot) {
         lock.lock()
         self.snapshot = snapshot
+        switch snapshot.layoutID {
+        case .thaiKedmanee, .thaiPattachote:
+            self.preferredThaiLayout = snapshot.layoutID
+        case .usQwerty, .dvorak:
+            self.preferredEnglishLayout = snapshot.layoutID
+        }
         lock.unlock()
+    }
+
+    public func updatePreferredLayouts(thai: KeyboardLayoutID?, english: KeyboardLayoutID?) {
+        lock.lock()
+        if let thai, thai == .thaiKedmanee || thai == .thaiPattachote {
+            self.preferredThaiLayout = thai
+        }
+        if let english, english == .usQwerty || english == .dvorak {
+            self.preferredEnglishLayout = english
+        }
+        lock.unlock()
+    }
+
+    public func preferredLayouts() -> (thai: KeyboardLayoutID, english: KeyboardLayoutID) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (thai: preferredThaiLayout, english: preferredEnglishLayout)
     }
 
     public func currentSnapshot() -> KeyboardLayoutSnapshot {
@@ -78,23 +122,14 @@ public final class UCKeyTranslator: KeyTranslating, @unchecked Sendable {
         modifiers: KeyModifiers,
         currentLanguage: Language
     ) -> TranslatedKey? {
-        let activeSnapshot = currentSnapshot()
+        lock.lock()
+        let activeSnapshot = snapshot
+        let thaiLayout = preferredThaiLayout
+        let englishLayout = preferredEnglishLayout
+        lock.unlock()
+
         let isShifted = modifiers.contains(.shift)
         let capsLockEnabled = modifiers.contains(.alphaShift)
-
-        let englishLayout: KeyboardLayoutID
-        let thaiLayout: KeyboardLayoutID
-        switch activeSnapshot.layoutID {
-        case .dvorak:
-            englishLayout = .dvorak
-            thaiLayout = .thaiKedmanee
-        case .thaiPattachote:
-            englishLayout = .usQwerty
-            thaiLayout = .thaiPattachote
-        case .usQwerty, .thaiKedmanee:
-            englishLayout = .usQwerty
-            thaiLayout = .thaiKedmanee
-        }
 
         let activeLayout: KeyboardLayoutID = (currentLanguage == .thai) ? thaiLayout : englishLayout
 

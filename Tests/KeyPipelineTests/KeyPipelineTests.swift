@@ -1959,10 +1959,10 @@ struct KeyPipelineControllerTests {
                 DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(15)) {
                     self.cond.lock()
                     self.lang = language
+                    self.timeline.append("tis-completed:\(language.rawValue)")
                     self.pending = false
                     self.cond.broadcast()
                     self.cond.unlock()
-                    self.timeline.append("tis-completed:\(language.rawValue)")
                 }
             }
             @discardableResult

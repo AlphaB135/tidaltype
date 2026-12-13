@@ -146,10 +146,8 @@ public struct UserDictionaryImporter: Sendable {
     ) throws -> UserDictImportReport {
         let files = resolveImportFiles(from: urls, fileManager: fileManager)
 
-        var enAdded = 0
-        var enSkipped = 0
-        var thAdded = 0
-        var thSkipped = 0
+        var englishCandidates: [String] = []
+        var thaiCandidates: [String] = []
         var ignoredLines = 0
 
         for fileURL in files {
@@ -158,31 +156,30 @@ public struct UserDictionaryImporter: Sendable {
             for word in lines {
                 switch Self.classifyLanguage(for: word, filenameHint: hint) {
                 case .english:
-                    if try englishDictionary.learnWord(word) {
-                        enAdded += 1
-                        _ = englishFilter?.learnWord(word)
-                    } else {
-                        enSkipped += 1
-                    }
+                    englishCandidates.append(word)
                 case .thai:
-                    if try thaiDictionary.learnWord(word) {
-                        thAdded += 1
-                        _ = thaiFilter?.learnWord(word)
-                    } else {
-                        thSkipped += 1
-                    }
+                    thaiCandidates.append(word)
                 case nil:
                     ignoredLines += 1
                 }
             }
         }
 
+        let addedEnglish = try englishDictionary.learnWords(englishCandidates)
+        if !addedEnglish.isEmpty {
+            _ = englishFilter?.learnWords(addedEnglish)
+        }
+        let addedThai = try thaiDictionary.learnWords(thaiCandidates)
+        if !addedThai.isEmpty {
+            _ = thaiFilter?.learnWords(addedThai)
+        }
+
         return UserDictImportReport(
             filesProcessed: files.count,
-            englishAdded: enAdded,
-            thaiAdded: thAdded,
-            englishSkipped: enSkipped,
-            thaiSkipped: thSkipped,
+            englishAdded: addedEnglish.count,
+            thaiAdded: addedThai.count,
+            englishSkipped: englishCandidates.count - addedEnglish.count,
+            thaiSkipped: thaiCandidates.count - addedThai.count,
             ignoredLines: ignoredLines
         )
     }

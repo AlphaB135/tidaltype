@@ -7,6 +7,7 @@ import TidalTypeAppCore
 @MainActor
 final class OnboardingUIState: ObservableObject {
     @Published var importSummary: String?
+    @Published var isImporting: Bool = false
 }
 
 @MainActor
@@ -14,9 +15,22 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     private let coordinator: AppCoordinator
     private let uiState = OnboardingUIState()
     private var permissionPollTask: Task<Void, Never>?
+    private var permissionPollGeneration: UInt64 = 0
+    private var lastObservedAccessibilityGranted: Bool
+    private var lastObservedMicAuthorized: Bool
+
+    private var needsSetupPolling: Bool {
+        !coordinator.accessibilityGranted
+            || !coordinator.isEventTapActive
+            || coordinator.microphoneStatus != .authorized
+            || !coordinator.installedLanguages.thai
+            || !coordinator.installedLanguages.english
+    }
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
+        self.lastObservedAccessibilityGranted = coordinator.accessibilityGranted
+        self.lastObservedMicAuthorized = (coordinator.microphoneStatus == .authorized)
         let placeholderView = OnboardingView(
             coordinator: coordinator,
             uiState: uiState,
@@ -57,18 +71,24 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 
     func showAndActivate() {
         coordinator.refreshStatus()
+        lastObservedAccessibilityGranted = coordinator.accessibilityGranted
+        lastObservedMicAuthorized = (coordinator.microphoneStatus == .authorized)
         showWindow(nil)
         window?.center()
-        reassertWindowFront()
-        startPermissionPolling()
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        startPermissionPollingIfNeeded()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         _ = notification
         coordinator.refreshStatus()
+        lastObservedAccessibilityGranted = coordinator.accessibilityGranted
+        lastObservedMicAuthorized = (coordinator.microphoneStatus == .authorized)
         if coordinator.accessibilityGranted && !coordinator.isEventTapActive {
-            coordinator.restartPipeline()
+            _ = coordinator.recoverEventTapIfNeeded()
         }
+        startPermissionPollingIfNeeded()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -77,37 +97,53 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func reassertWindowFront() {
-        guard let window else { return }
-        if !window.isVisible {
-            showWindow(nil)
-        }
+        guard let window, window.isVisible else { return }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func startPermissionPolling() {
-        stopPermissionPolling()
+    private func startPermissionPollingIfNeeded() {
+        guard needsSetupPolling, window?.isVisible == true else {
+            stopPermissionPolling()
+            return
+        }
+        guard permissionPollTask == nil else { return }
+        permissionPollGeneration &+= 1
+        let generation = permissionPollGeneration
         permissionPollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self, self.window?.isVisible == true else {
+                guard !Task.isCancelled,
+                      let self,
+                      self.permissionPollGeneration == generation,
+                      self.window?.isVisible == true else {
                     break
                 }
-                let wasTrusted = self.coordinator.accessibilityGranted
-                let wasMicAuthorized = self.coordinator.microphoneStatus == .authorized
                 self.coordinator.refreshStatus()
-                if self.coordinator.accessibilityGranted && !self.coordinator.isEventTapActive {
-                    self.coordinator.restartPipeline()
+                let isTrusted = self.coordinator.accessibilityGranted
+                let isMicAuthorized = self.coordinator.microphoneStatus == .authorized
+                let newlyTrusted = !self.lastObservedAccessibilityGranted && isTrusted
+                let newlyMicAuthorized = !self.lastObservedMicAuthorized && isMicAuthorized
+                self.lastObservedAccessibilityGranted = isTrusted
+                self.lastObservedMicAuthorized = isMicAuthorized
+                if newlyTrusted && !self.coordinator.isEventTapActive {
+                    _ = self.coordinator.recoverEventTapIfNeeded()
                 }
-                if (!wasTrusted && self.coordinator.accessibilityGranted)
-                    || (!wasMicAuthorized && self.coordinator.microphoneStatus == .authorized) {
+                if newlyTrusted || newlyMicAuthorized {
                     self.reassertWindowFront()
                 }
+                if !self.needsSetupPolling {
+                    break
+                }
+            }
+            if let self, self.permissionPollGeneration == generation {
+                self.permissionPollTask = nil
             }
         }
     }
 
     private func stopPermissionPolling() {
+        permissionPollGeneration &+= 1
         permissionPollTask?.cancel()
         permissionPollTask = nil
     }
@@ -203,12 +239,17 @@ struct OnboardingView: View {
                         }
                     }
                     Spacer()
-                    Button("Import Word List...") {
+                    Button(uiState.isImporting ? "Importing..." : "Import Word List...") {
                         let urls = WordListImportPanel.selectURLs()
                         guard !urls.isEmpty else { return }
-                        let report = coordinator.importUserDictionaries(from: urls)
-                        uiState.importSummary = report?.summaryText ?? coordinator.statusMessage
+                        uiState.isImporting = true
+                        Task { @MainActor in
+                            defer { uiState.isImporting = false }
+                            let report = await coordinator.importUserDictionariesAsync(from: urls)
+                            uiState.importSummary = report?.summaryText ?? coordinator.statusMessage
+                        }
                     }
+                    .disabled(uiState.isImporting)
                 }
                 .padding(6)
             }
@@ -219,7 +260,7 @@ struct OnboardingView: View {
                 Button("Refresh Status") {
                     coordinator.refreshStatus()
                     if coordinator.accessibilityGranted && !coordinator.isEventTapActive {
-                        coordinator.restartPipeline()
+                        _ = coordinator.recoverEventTapIfNeeded()
                     }
                 }
                 Spacer()
