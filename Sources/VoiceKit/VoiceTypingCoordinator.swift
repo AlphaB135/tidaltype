@@ -861,16 +861,17 @@ private final class SessionTranscriptBox: @unchecked Sendable {
         var segments = finalizedSegments
         let trailingTranscript = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trailingTranscript.isEmpty {
-            segments.append(trailingTranscript)
+            VoiceTranscriptNormalizer.mergeSegment(into: &segments, incoming: trailingTranscript)
         }
-        let finalText = segments.joined(separator: " ")
+        let finalText = VoiceTranscriptNormalizer.assembleFinalText(segments: segments)
         let pendingInterim = pendingUninjectedInterim
         pendingUninjectedInterim = nil
         let pendingEdit: TranscriptEdit?
         if !fallbackPaste, let pendingInterim {
-            let normalizedTarget = pendingInterim.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let trimmedTrailing = Self.trimmingTrailingWhitespace(pendingInterim)
+            let normalizedTarget = trimmedTrailing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? ""
-                : pendingInterim
+                : trimmedTrailing
             pendingEdit = differ.update(
                 target: normalizedTarget,
                 isFinal: true,
@@ -904,15 +905,24 @@ private final class SessionTranscriptBox: @unchecked Sendable {
             return
         }
 
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let committedFullText = VoiceTranscriptNormalizer.joinSegments(finalizedSegments)
+        let overlap = VoiceTranscriptNormalizer.stripCommittedOverlap(
+            incoming: text,
+            committedFullText: committedFullText,
+            lastFinalizedSegment: finalizedSegments.last
+        )
+        let normalizedLive = overlap.text
+        let trimmed = normalizedLive.trimmingCharacters(in: .whitespacesAndNewlines)
         if needsInterUtteranceSpace {
-            if !trimmed.isEmpty {
-                activeUtterancePrefix = (text.first?.isWhitespace == true) ? "" : " "
+            if !trimmed.isEmpty && !overlap.strippedOverlap {
+                activeUtterancePrefix = (normalizedLive.first?.isWhitespace == true) ? "" : " "
             } else {
                 activeUtterancePrefix = ""
             }
+        } else {
+            activeUtterancePrefix = ""
         }
-        let targetText = trimmed.isEmpty ? "" : (activeUtterancePrefix + text)
+        let targetText = trimmed.isEmpty ? "" : (activeUtterancePrefix + normalizedLive)
 
         let now = clock.now
         let canInjectNow: Bool
@@ -946,9 +956,11 @@ private final class SessionTranscriptBox: @unchecked Sendable {
 
     private func handleFinal(_ text: String) throws {
         lock.lock()
+        let priorCommittedFullText = VoiceTranscriptNormalizer.joinSegments(finalizedSegments)
+        let priorLastSegment = finalizedSegments.last
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            finalizedSegments.append(trimmed)
+            VoiceTranscriptNormalizer.mergeSegment(into: &finalizedSegments, incoming: trimmed)
         }
         latestTranscript = ""
         pendingUninjectedInterim = nil
@@ -959,14 +971,28 @@ private final class SessionTranscriptBox: @unchecked Sendable {
             return
         }
 
+        let overlap = VoiceTranscriptNormalizer.stripCommittedOverlap(
+            incoming: text,
+            committedFullText: priorCommittedFullText,
+            lastFinalizedSegment: priorLastSegment
+        )
+        let normalizedLive = Self.trimmingTrailingWhitespace(overlap.text)
+        let normalizedTrimmed = normalizedLive.trimmingCharacters(in: .whitespacesAndNewlines)
+
         let targetText: String
-        if trimmed.isEmpty {
+        if normalizedTrimmed.isEmpty {
             targetText = ""
         } else {
             if needsInterUtteranceSpace {
-                activeUtterancePrefix = (text.first?.isWhitespace == true) ? "" : " "
+                if !overlap.strippedOverlap {
+                    activeUtterancePrefix = (normalizedLive.first?.isWhitespace == true) ? "" : " "
+                } else {
+                    activeUtterancePrefix = ""
+                }
+            } else {
+                activeUtterancePrefix = ""
             }
-            targetText = activeUtterancePrefix + text
+            targetText = activeUtterancePrefix + normalizedLive
             needsInterUtteranceSpace = false
         }
         activeUtterancePrefix = ""
@@ -982,6 +1008,19 @@ private final class SessionTranscriptBox: @unchecked Sendable {
         if !edit.isNoOp {
             try textInjector.typeDiff(backspaceCount: edit.backspaceCount, appendText: edit.insertText)
         }
+    }
+
+    private static func trimmingTrailingWhitespace(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            if text[prev].isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(text[..<end])
     }
 
     private func evaluateCompletionAfterEvent() -> Bool {

@@ -2268,4 +2268,541 @@ struct VoiceKitTests {
         #expect(capture2.stopCount == 2)
         #expect(spy2.renderedText() == "After timeout")
     }
+
+    @Test("VoiceTranscriptNormalizer deduplicates cumulative Thai prefixes and normalizes word-segmented Thai spaces without altering normal prose")
+    func transcriptNormalizerDedupAndThaiSpacing() {
+        // 1. Cumulative extension dedup (exact bug from live dictation)
+        var segs1: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &segs1, incoming: "ตอนแรกคิดว่ามันจะรีมิตแค่ 500,000 token")
+        VoiceTranscriptNormalizer.mergeSegment(
+            into: &segs1,
+            incoming: "ตอนแรกคิดว่ามันจะรีมิตแค่ 500,000 token แต่ไม่ใช่ เพราะของจริงมันก็คือตัว TPM"
+        )
+        #expect(
+            VoiceTranscriptNormalizer.assembleFinalText(segments: segs1)
+                == "ตอนแรกคิดว่ามันจะรีมิตแค่ 500,000 token แต่ไม่ใช่ เพราะของจริงมันก็คือตัว TPM"
+        )
+
+        // 2. Exact duplicate clause echo dedup
+        var segs2: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &segs2, incoming: "เดี๋ยวขอไปเอาของก่อน")
+        VoiceTranscriptNormalizer.mergeSegment(into: &segs2, incoming: "เดี๋ยวขอไปเอาของก่อน")
+        VoiceTranscriptNormalizer.mergeSegment(into: &segs2, incoming: "ค่อยมาแก้")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: segs2) == "เดี๋ยวขอไปเอาของก่อน ค่อยมาแก้")
+
+        // 3. Word-by-word Thai ASR spacing artifact collapsed while keeping English/mixed spaces intact
+        let tokenizedThai = "ว่า แต่ ไอ้ ตัว แอป เรา มัน ไม่ ใช่ ไอ้ ตัว app key longer ไม่ งั้น โดน ด่า ยับ แน่ นอน"
+        #expect(
+            VoiceTranscriptNormalizer.normalizeThaiWordSpacing(tokenizedThai)
+                == "ว่าแต่ไอ้ตัวแอปเรามันไม่ใช่ไอ้ตัว app key longer ไม่งั้นโดนด่ายับแน่นอน"
+        )
+
+        let tokenizedThai2 = "เอา จริง แทบ ไม่ ต้อง พิมพ์ แล้ว ตอน นี้ มี ฟีเจอร์ ที่ เรา ทำ แก้ คำ แค่ ไอ้ ตัว ที่ พิมพ์ ตาม เสียง นี่ ก็ แม่น สุด ๆ แล้ว ตาม สไตล์ ของ Google"
+        #expect(
+            VoiceTranscriptNormalizer.normalizeThaiWordSpacing(tokenizedThai2)
+                == "เอาจริงแทบไม่ต้องพิมพ์แล้วตอนนี้มีฟีเจอร์ที่เราทำแก้คำแค่ไอ้ตัวที่พิมพ์ตามเสียงนี่ก็แม่นสุดๆแล้วตามสไตล์ของ Google"
+        )
+
+        // 4. Normal Thai clause spacing is preserved untouched
+        let normalThai = "อันนี้เทสพิมพ์ผ่านด้วยเสียง ไม่รู้ว่าโอเคไหม ลองเช็คดู ผ่านๆๆๆ"
+        #expect(VoiceTranscriptNormalizer.normalizeThaiWordSpacing(normalThai) == normalThai)
+
+        // 5. Latin mid-word overlap is never clipped (both prefix and suffix/prefix)
+        var latinSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &latinSegs, incoming: "application")
+        VoiceTranscriptNormalizer.mergeSegment(into: &latinSegs, incoming: "cationic")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: latinSegs) == "application cationic")
+
+        // 6. Short exact duplicates (< 6 scalars) are preserved identically in both modes
+        var shortOkSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &shortOkSegs, incoming: "ok")
+        VoiceTranscriptNormalizer.mergeSegment(into: &shortOkSegs, incoming: "ok")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: shortOkSegs) == "ok ok")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "ok",
+                committedFullText: "ok",
+                lastFinalizedSegment: "ok"
+            ) == .init(text: "ok", strippedOverlap: false, strippedTrailingPunctuation: false)
+        )
+
+        var shortHelloSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &shortHelloSegs, incoming: "Hello")
+        VoiceTranscriptNormalizer.mergeSegment(into: &shortHelloSegs, incoming: "Hello")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: shortHelloSegs) == "Hello Hello")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "Hello",
+                committedFullText: "Hello",
+                lastFinalizedSegment: "Hello"
+            ) == .init(text: "Hello", strippedOverlap: false, strippedTrailingPunctuation: false)
+        )
+
+        // 7. Short & ASCII alphanumeric mid-word prefixes are never stripped
+        for (first, second) in [
+            ("ok", "okay"),
+            ("I", "It works"),
+            ("server", "servers are down"),
+            ("application", "applications"),
+        ] {
+            var segs: [String] = []
+            VoiceTranscriptNormalizer.mergeSegment(into: &segs, incoming: first)
+            VoiceTranscriptNormalizer.mergeSegment(into: &segs, incoming: second)
+            #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: segs) == "\(first) \(second)")
+            let liveResult = VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: second,
+                committedFullText: first,
+                lastFinalizedSegment: first
+            )
+            #expect(liveResult == .init(text: second, strippedOverlap: false, strippedTrailingPunctuation: false))
+        }
+
+        // 8. Thai no-space continuation & suffix-prefix overlap preserve exact spacing (no bogus space)
+        var thaiContSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &thaiContSegs, incoming: "เดี๋ยวขอไปเอาของก่อน")
+        VoiceTranscriptNormalizer.mergeSegment(into: &thaiContSegs, incoming: "เดี๋ยวขอไปเอาของก่อนนะครับ")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: thaiContSegs) == "เดี๋ยวขอไปเอาของก่อนนะครับ")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "เดี๋ยวขอไปเอาของก่อนนะครับ",
+                committedFullText: "เดี๋ยวขอไปเอาของก่อน",
+                lastFinalizedSegment: "เดี๋ยวขอไปเอาของก่อน"
+            ) == .init(text: "นะครับ", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        var suffixNoSpaceSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &suffixNoSpaceSegs, incoming: "เดี๋ยวไปเอาของก่อน")
+        VoiceTranscriptNormalizer.mergeSegment(into: &suffixNoSpaceSegs, incoming: "เอาของก่อนนะครับ")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: suffixNoSpaceSegs) == "เดี๋ยวไปเอาของก่อนนะครับ")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "เอาของก่อนนะครับ",
+                committedFullText: "เดี๋ยวไปเอาของก่อน",
+                lastFinalizedSegment: "เดี๋ยวไปเอาของก่อน"
+            ) == .init(text: "นะครับ", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        var suffixWithSpaceSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &suffixWithSpaceSegs, incoming: "เดี๋ยวไปเอาของก่อน")
+        VoiceTranscriptNormalizer.mergeSegment(into: &suffixWithSpaceSegs, incoming: "เอาของก่อน ค่อยมาแก้")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: suffixWithSpaceSegs) == "เดี๋ยวไปเอาของก่อน ค่อยมาแก้")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "เอาของก่อน ค่อยมาแก้",
+                committedFullText: "เดี๋ยวไปเอาของก่อน",
+                lastFinalizedSegment: "เดี๋ยวไปเอาของก่อน"
+            ) == .init(text: " ค่อยมาแก้", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        // 9. English punctuation revisions & equal-length punctuationless echo preservation
+        var echoPunctSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &echoPunctSegs, incoming: "Hello world.")
+        VoiceTranscriptNormalizer.mergeSegment(into: &echoPunctSegs, incoming: "Hello world")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: echoPunctSegs) == "Hello world.")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "Hello world",
+                committedFullText: "Hello world.",
+                lastFinalizedSegment: "Hello world."
+            ) == .init(text: "", strippedOverlap: true, strippedTrailingPunctuation: true)
+        )
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "Hello world.",
+                committedFullText: "Hello world",
+                lastFinalizedSegment: "Hello world"
+            ) == .init(text: ".", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "Hello world, how are you?",
+                committedFullText: "Hello world",
+                lastFinalizedSegment: "Hello world"
+            ) == .init(text: ", how are you?", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "Hello world?",
+                committedFullText: "Hello world.",
+                lastFinalizedSegment: "Hello world."
+            ) == .init(text: "", strippedOverlap: true, strippedTrailingPunctuation: true)
+        )
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "Hello world, how are you?",
+                committedFullText: "Hello world.",
+                lastFinalizedSegment: "Hello world."
+            ) == .init(text: " how are you?", strippedOverlap: true, strippedTrailingPunctuation: true)
+        )
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "Hello world , how are you?",
+                committedFullText: "Hello world.",
+                lastFinalizedSegment: "Hello world."
+            ) == .init(text: " how are you?", strippedOverlap: true, strippedTrailingPunctuation: true)
+        )
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "Hello world ,how are you?",
+                committedFullText: "Hello world.",
+                lastFinalizedSegment: "Hello world."
+            ) == .init(text: " how are you?", strippedOverlap: true, strippedTrailingPunctuation: true)
+        )
+
+        // 10. Consistent joinSegments + cross-format tokenized <-> merged Thai deduplication
+        #expect(VoiceTranscriptNormalizer.joinSegments(["สวัสดี", "ครับ"]) == "สวัสดี ครับ")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: ["เอา", "จริง", "แทบ", "ไม่"]) == "เอาจริงแทบไม่")
+
+        var crossFormatSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &crossFormatSegs, incoming: "เอา จริง แทบ ไม่")
+        VoiceTranscriptNormalizer.mergeSegment(into: &crossFormatSegs, incoming: "เอาจริงแทบไม่ต้องพิมพ์แล้ว")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: crossFormatSegs) == "เอาจริงแทบไม่ต้องพิมพ์แล้ว")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "เอาจริงแทบไม่ต้องพิมพ์แล้ว",
+                committedFullText: "เอา จริง แทบ ไม่",
+                lastFinalizedSegment: "เอา จริง แทบ ไม่"
+            ) == .init(text: "ต้องพิมพ์แล้ว", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        // Continuing tokenized Thai run across utterances collapses boundary identically to pasteboard
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "ว่า แต่ ไอ้ ตัว แอป เรา มัน",
+                committedFullText: "ว่า แต่ ไอ้ ตัว แอป",
+                lastFinalizedSegment: "ว่า แต่ ไอ้ ตัว แอป"
+            ) == .init(text: "เรามัน", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        // Tail-overlap from collapsed Thai run into <4-token continuation collapses identically to pasteboard
+        var tailOverlapThaiSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &tailOverlapThaiSegs, incoming: "เอา จริง แทบ ไม่")
+        VoiceTranscriptNormalizer.mergeSegment(into: &tailOverlapThaiSegs, incoming: "แทบ ไม่ ต้อง")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: tailOverlapThaiSegs) == "เอาจริงแทบไม่ต้อง")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "แทบ ไม่ ต้อง",
+                committedFullText: "เอา จริง แทบ ไม่",
+                lastFinalizedSegment: "เอา จริง แทบ ไม่"
+            ) == .init(text: "ต้อง", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        // Tail-overlap into mixed English retains space before Latin token
+        var tailOverlapMixedSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &tailOverlapMixedSegs, incoming: "ว่า แต่ ไอ้ ตัว แอป เรา")
+        VoiceTranscriptNormalizer.mergeSegment(into: &tailOverlapMixedSegs, incoming: "แอป เรา app ใหม่")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: tailOverlapMixedSegs) == "ว่าแต่ไอ้ตัวแอปเรา app ใหม่")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "แอป เรา app ใหม่",
+                committedFullText: "ว่า แต่ ไอ้ ตัว แอป เรา",
+                lastFinalizedSegment: "ว่า แต่ ไอ้ ตัว แอป เรา"
+            ) == .init(text: " app ใหม่", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        // Short 4-token Thai run (raw >= 6 scalars, normalized < 6 scalars) stays aligned across Pass 2 fallback
+        var shortThaiRunSegs: [String] = []
+        VoiceTranscriptNormalizer.mergeSegment(into: &shortThaiRunSegs, incoming: "ก ข ค ง")
+        VoiceTranscriptNormalizer.mergeSegment(into: &shortThaiRunSegs, incoming: "ก ข ค ง จ")
+        #expect(VoiceTranscriptNormalizer.assembleFinalText(segments: shortThaiRunSegs) == "กขคงจ")
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "ก ข ค ง จ",
+                committedFullText: "ก ข ค ง",
+                lastFinalizedSegment: "ก ข ค ง"
+            ) == .init(text: "จ", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        // <4-token tokenized utterance extended into >=4-token incoming never duplicates in live mode
+        #expect(
+            VoiceTranscriptNormalizer.stripCommittedOverlap(
+                incoming: "เอา จริง แทบ ไม่ ต้อง พิมพ์ แล้ว",
+                committedFullText: "เอา จริง แทบ",
+                lastFinalizedSegment: "เอา จริง แทบ"
+            ) == .init(text: " ไม่ต้องพิมพ์แล้ว", strippedOverlap: true, strippedTrailingPunctuation: false)
+        )
+
+        // 11. Trailing sentence punctuation preserves short-Thai run collapse without gluing next clause
+        #expect(
+            VoiceTranscriptNormalizer.normalizeThaiWordSpacing("เอา จริง แทบ ไม่.")
+                == "เอาจริงแทบไม่."
+        )
+        #expect(
+            VoiceTranscriptNormalizer.normalizeThaiWordSpacing("เอา จริง แทบ ไม่, แต่ เรา ทำ ได้ นะ")
+                == "เอาจริงแทบไม่, แต่เราทำได้นะ"
+        )
+        #expect(
+            VoiceTranscriptNormalizer.normalizeThaiWordSpacing("สวัสดี. ครับ เรา ไป")
+                == "สวัสดี. ครับ เรา ไป"
+        )
+    }
+
+    @Test("VoiceTypingCoordinator prevents cumulative clause duplication in both pasteboard and live modes")
+    func voiceCoordinatorPreventsCumulativeClauseDuplicationInBothModes() async throws {
+        // Mirrors real mid-hold PTT: Utterance 1 finalizes + completes DURING hold (before audioStreamEnd),
+        // then Utterance 2 arrives cumulatively after audioStreamEnd repeating the Utterance 1 prefix.
+        final class CumulativeMultiUtteranceTransport: GeminiLiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private let preEndPayloads: [String]
+            private let postEndPayloads: [String]
+            private var setupSent = false
+            private var sawAudio = false
+            private var preIdx = 0
+            private var polledAfterPreEnd = false
+            private var streamEndSeen = false
+            private var postIdx = 0
+            private var closed = false
+
+            init(preEndPayloads: [String], postEndPayloads: [String]) {
+                self.preEndPayloads = preEndPayloads
+                self.postEndPayloads = postEndPayloads
+            }
+
+            /// True only after `receiveTask` has finished handling the final pre-end payload
+            /// and looped back into `receiveText()` awaiting `audioStreamEnd`.
+            var didFinishHandlingPreEndPayloads: Bool {
+                lock.withLock { polledAfterPreEnd }
+            }
+
+            func sendText(_ text: String) async throws {
+                lock.withLock {
+                    if text.contains("audio") && text.contains("realtimeInput") {
+                        sawAudio = true
+                    }
+                    if text.contains("audioStreamEnd") {
+                        streamEndSeen = true
+                    }
+                }
+            }
+
+            func receiveText() async throws -> String {
+                while true {
+                    let payload: String? = lock.withLock {
+                        if closed { return "CLOSED" }
+                        if !setupSent {
+                            setupSent = true
+                            return #"{"setupComplete":{}}"#
+                        }
+                        if sawAudio && preIdx < preEndPayloads.count {
+                            let next = preEndPayloads[preIdx]
+                            preIdx += 1
+                            return next
+                        }
+                        if sawAudio && preIdx >= preEndPayloads.count && !streamEndSeen {
+                            polledAfterPreEnd = true
+                        }
+                        if streamEndSeen && preIdx >= preEndPayloads.count && postIdx < postEndPayloads.count {
+                            let next = postEndPayloads[postIdx]
+                            postIdx += 1
+                            return next
+                        }
+                        return nil
+                    }
+                    if payload == "CLOSED" {
+                        throw CancellationError()
+                    }
+                    if let payload {
+                        return payload
+                    }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+            }
+
+            func close() async {
+                lock.withLock { closed = true }
+            }
+        }
+
+        func runDualModeScenario(
+            tag: String,
+            preEndPayloads: [String],
+            postEndPayloads: [String],
+            expectedPreEndLiveText: String,
+            expectedPasteboardText: String,
+            expectedLiveText: String
+        ) async throws {
+            // 1. Pasteboard fallback mode (Terminals)
+            let pasteTransport = CumulativeMultiUtteranceTransport(
+                preEndPayloads: preEndPayloads,
+                postEndPayloads: postEndPayloads
+            )
+            let pasteSpy = SpyVoiceTextInjector()
+            let pasteCoord = VoiceTypingCoordinator(
+                keychainStore: MockKeychainStore(initial: "DUMMY_PASTE_\(tag)"),
+                permissionChecker: MockMicPermissionChecker(),
+                audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x05, count: 3_200)]),
+                textInjector: pasteSpy,
+                transportFactory: { _, _ in pasteTransport },
+                flushTimeout: .milliseconds(500),
+                silenceTailDurationMs: 0
+            )
+            pasteCoord.beginPushToTalk(customVocabulary: [], pasteboardFallback: true)
+            let d1 = ContinuousClock.now + .seconds(2)
+            while (!pasteTransport.didFinishHandlingPreEndPayloads || pasteCoord.state != .listening) && ContinuousClock.now < d1 {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(pasteTransport.didFinishHandlingPreEndPayloads, "Pre-end payloads not handled for paste \(tag)")
+            await pasteCoord.endPushToTalkAndWait()
+            #expect(pasteCoord.state == .idle)
+            #expect(pasteSpy.operations == [.pasteText(expectedPasteboardText)], "Paste mismatch for \(tag)")
+
+            // 2. Live streaming mode (Browsers / Electron / AppKit)
+            let liveTransport = CumulativeMultiUtteranceTransport(
+                preEndPayloads: preEndPayloads,
+                postEndPayloads: postEndPayloads
+            )
+            let liveSpy = SpyVoiceTextInjector()
+            let liveCoord = VoiceTypingCoordinator(
+                keychainStore: MockKeychainStore(initial: "DUMMY_LIVE_\(tag)"),
+                permissionChecker: MockMicPermissionChecker(),
+                audioCapture: MockAudioCaptureEngine(initialFrames: [Data(repeating: 0x05, count: 3_200)]),
+                textInjector: liveSpy,
+                transportFactory: { _, _ in liveTransport },
+                flushTimeout: .milliseconds(500),
+                diffThrottleInterval: .zero,
+                silenceTailDurationMs: 0
+            )
+            liveCoord.beginPushToTalk(customVocabulary: [], pasteboardFallback: false)
+            let d2 = ContinuousClock.now + .seconds(2)
+            while (!liveTransport.didFinishHandlingPreEndPayloads || liveSpy.renderedText() != expectedPreEndLiveText)
+                    && ContinuousClock.now < d2 {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(liveTransport.didFinishHandlingPreEndPayloads, "Pre-end payloads not handled for live \(tag)")
+            #expect(liveSpy.renderedText() == expectedPreEndLiveText, "Pre-end live text mismatch for \(tag)")
+            await liveCoord.endPushToTalkAndWait()
+            #expect(liveCoord.state == .idle)
+            #expect(liveSpy.renderedText() == expectedLiveText, "Live mismatch for \(tag)")
+        }
+
+        // Scenario A: Real-world Thai cumulative clause repetition with space between clauses
+        try await runDualModeScenario(
+            tag: "THAI_CUMULATIVE_SPACE",
+            preEndPayloads: [
+                #"{"serverContent":{"interimInputTranscription":{"text":"เดี๋ยวขอไปเอาของก่อน"}}}"#,
+                #"{"serverContent":{"inputTranscription":{"text":"เดี๋ยวขอไปเอาของก่อน","languageCode":"th"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            postEndPayloads: [
+                #"{"serverContent":{"interimInputTranscription":{"text":"เดี๋ยวขอไปเอาของก่อน ค่อยมาแก้"}}}"#,
+                #"{"serverContent":{"inputTranscription":{"text":"เดี๋ยวขอไปเอาของก่อน ค่อยมาแก้ เป็นตอนถึงแล้วเดี๋ยวทักบอกอีกที","languageCode":"th"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            expectedPreEndLiveText: "เดี๋ยวขอไปเอาของก่อน",
+            expectedPasteboardText: "เดี๋ยวขอไปเอาของก่อน ค่อยมาแก้ เป็นตอนถึงแล้วเดี๋ยวทักบอกอีกที",
+            expectedLiveText: "เดี๋ยวขอไปเอาของก่อน ค่อยมาแก้ เป็นตอนถึงแล้วเดี๋ยวทักบอกอีกที"
+        )
+
+        // Scenario B: Thai no-space continuation (must NOT insert bogus space in live mode)
+        try await runDualModeScenario(
+            tag: "THAI_NO_SPACE_CONT",
+            preEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"เดี๋ยวขอไปเอาของก่อน","languageCode":"th"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            postEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"เดี๋ยวขอไปเอาของก่อนนะครับ","languageCode":"th"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            expectedPreEndLiveText: "เดี๋ยวขอไปเอาของก่อน",
+            expectedPasteboardText: "เดี๋ยวขอไปเอาของก่อนนะครับ",
+            expectedLiveText: "เดี๋ยวขอไปเอาของก่อนนะครับ"
+        )
+
+        // Scenario C: Continuing word-segmented Thai run across utterances (live == pasteboard parity)
+        try await runDualModeScenario(
+            tag: "TOKENIZED_THAI_CONT",
+            preEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"ว่า แต่ ไอ้ ตัว แอป","languageCode":"th"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            postEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"ว่า แต่ ไอ้ ตัว แอป เรา มัน","languageCode":"th"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            expectedPreEndLiveText: "ว่าแต่ไอ้ตัวแอป",
+            expectedPasteboardText: "ว่าแต่ไอ้ตัวแอปเรามัน",
+            expectedLiveText: "ว่าแต่ไอ้ตัวแอปเรามัน"
+        )
+
+        // Scenario D: English punctuation addition without space + trailing whitespace on Utterance 1 avoiding double space
+        try await runDualModeScenario(
+            tag: "EN_PUNCT_ADD",
+            preEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"Hello world","languageCode":"en"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            postEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"Hello world, how are you?","languageCode":"en"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            expectedPreEndLiveText: "Hello world",
+            expectedPasteboardText: "Hello world, how are you?",
+            expectedLiveText: "Hello world, how are you?"
+        )
+
+        // Scenario E: Trailing whitespace on Utterance 1 never creates double space before Utterance 2
+        try await runDualModeScenario(
+            tag: "TRAILING_WS_NO_DOUBLE_SPACE",
+            preEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"Hello world ","languageCode":"en"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            postEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"Next sentence.","languageCode":"en"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            expectedPreEndLiveText: "Hello world",
+            expectedPasteboardText: "Hello world Next sentence.",
+            expectedLiveText: "Hello world Next sentence."
+        )
+
+        // Scenario F: Short exact repeat ("ok" + "ok") preserved in BOTH modes
+        try await runDualModeScenario(
+            tag: "SHORT_REPEAT_PARITY",
+            preEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"ok","languageCode":"en"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            postEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"ok","languageCode":"en"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            expectedPreEndLiveText: "ok",
+            expectedPasteboardText: "ok ok",
+            expectedLiveText: "ok ok"
+        )
+
+        // Scenario G: Tail-overlap from collapsed Thai run into <4-token continuation stays aligned across both modes
+        try await runDualModeScenario(
+            tag: "THAI_TAIL_OVERLAP_PARITY",
+            preEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"เอา จริง แทบ ไม่","languageCode":"th"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            postEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"แทบ ไม่ ต้อง","languageCode":"th"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            expectedPreEndLiveText: "เอาจริงแทบไม่",
+            expectedPasteboardText: "เอาจริงแทบไม่ต้อง",
+            expectedLiveText: "เอาจริงแทบไม่ต้อง"
+        )
+
+        // Scenario H: Leading space before punctuation after committed period avoids ". ," in live mode
+        try await runDualModeScenario(
+            tag: "SPACED_PUNCT_REVISION",
+            preEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"Hello world.","languageCode":"en"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            postEndPayloads: [
+                #"{"serverContent":{"inputTranscription":{"text":"Hello world , how are you?","languageCode":"en"}}}"#,
+                #"{"serverContent":{"generationComplete":true}}"#,
+            ],
+            expectedPreEndLiveText: "Hello world.",
+            expectedPasteboardText: "Hello world , how are you?",
+            expectedLiveText: "Hello world. how are you?"
+        )
+    }
 }
