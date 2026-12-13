@@ -24,11 +24,7 @@ What it does
     status pill anchored near your text cursor. Release to finish, Esc to cancel.
   - Clean Auto-Learn: repeated confirmed Shift+Delete flips (2x) can be
     learned into your personal word list while rejecting wrong-layout
-    garbage and poisoned dictionary words. Toggleable from the menu bar
-    popover or Settings.
-  - Menu bar popover (adapts to macOS Light and Dark mode): switch Auto /
-    Manual / Off, check live voice status, convert/undo, toggle Clean
-    Auto-Learn, and override the current app's rule in one click.
+    garbage and poisoned dictionary words. Toggleable in Settings.
   - Per-app rules: automatic / manual / off, preferred language.
 
 Every shortcut can be changed in Settings -> Hotkeys.

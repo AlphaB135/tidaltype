@@ -67,8 +67,6 @@ public final class KeyPipelineController: @unchecked Sendable {
     private var workerCancellation: CancellationFlag?
     private var eventTapHook: CGEventTapHook?
     private var _fallbackLanguage: Language = .english
-    private var _lastExternalBundleIdentifier: String?
-    private let selfBundleIdentifier: String?
 
     public let injector: any TextInjecting
     public let inputSourceController: (any InputSourceControlling)?
@@ -135,8 +133,7 @@ public final class KeyPipelineController: @unchecked Sendable {
         decider: CorrectionDecider = CorrectionDecider(),
         globalCorrectionMode: CorrectionMode = .automatic,
         autoLearnEnabled: Bool = true,
-        autoLearnManager: AutoLearnManager? = nil,
-        selfBundleIdentifier: String? = nil
+        autoLearnManager: AutoLearnManager? = nil
     ) {
         self.injector = injector
         self.inputSourceController = inputSourceController
@@ -158,12 +155,6 @@ public final class KeyPipelineController: @unchecked Sendable {
         self.decider = decider
         self._globalCorrectionMode = globalCorrectionMode
         self.autoLearnManager = autoLearnManager ?? AutoLearnManager(isEnabled: autoLearnEnabled)
-        let normalizedSelfBundle = selfBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.selfBundleIdentifier = (normalizedSelfBundle?.isEmpty == false) ? normalizedSelfBundle : nil
-        if let activeBundle = perAppRuleStore.activeBundleIdentifier,
-           activeBundle != self.selfBundleIdentifier {
-            self._lastExternalBundleIdentifier = activeBundle
-        }
     }
 
     public func setAutoLearnEnabled(_ enabled: Bool) {
@@ -284,14 +275,6 @@ public final class KeyPipelineController: @unchecked Sendable {
             }
         }
         perAppRuleStore.startObserving(sessionID: ruleSession)
-        if let initialBundle = perAppRuleStore.activeBundleIdentifier,
-           initialBundle != selfBundleIdentifier {
-            stateLock.lock()
-            if _lastExternalBundleIdentifier == nil {
-                _lastExternalBundleIdentifier = initialBundle
-            }
-            stateLock.unlock()
-        }
 
         guard isActiveStartEpoch(myEpoch) else {
             cleanupSessions()
@@ -1041,32 +1024,13 @@ public final class KeyPipelineController: @unchecked Sendable {
         isCancelled: @escaping @Sendable () -> Bool
     ) {
         guard !isCancelled() else { return }
-
-        // Preserving the uncommitted word buffer when activating TidalType's own
-        // menu bar popover (and returning to the exact same external app right after)
-        // allows popover "Convert Word / Selection" to act on the user's last typed word.
-        if let selfBundleIdentifier, bundleID == selfBundleIdentifier {
-            currentEventTapHook()?.refreshSecureInputCacheAsync()
-            return
+        let buffer = ensureWordBufferInitialized()
+        if !secureInputChecker.isSecureInputActive() {
+            finalizeAutoLearnIfReady(buffer: buffer)
+        } else {
+            autoLearnManager.discardStaged(resetCycle: true)
         }
-
-        let returningToSameExternalApp: Bool = {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            let isSame = (bundleID != nil && bundleID == _lastExternalBundleIdentifier)
-            _lastExternalBundleIdentifier = bundleID
-            return isSame
-        }()
-
-        if !returningToSameExternalApp {
-            let buffer = ensureWordBufferInitialized()
-            if !secureInputChecker.isSecureInputActive() {
-                finalizeAutoLearnIfReady(buffer: buffer)
-            } else {
-                autoLearnManager.discardStaged(resetCycle: true)
-            }
-            buffer.reset()
-        }
+        buffer.reset()
         currentEventTapHook()?.refreshSecureInputCacheAsync()
 
         guard let preferred = perAppRuleStore.resolvedPreferredLanguage(for: bundleID) else {

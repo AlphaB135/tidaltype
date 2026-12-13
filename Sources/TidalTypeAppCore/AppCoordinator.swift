@@ -208,8 +208,7 @@ public final class AppCoordinator: ObservableObject {
             secureInputChecker: self.secureInputChecker,
             globalCorrectionMode: initialMode,
             autoLearnEnabled: initialAutoLearn,
-            autoLearnManager: self.autoLearnManager,
-            selfBundleIdentifier: self.selfBundleIdentifier
+            autoLearnManager: self.autoLearnManager
         )
         self.pipelineController = controller
 
@@ -705,8 +704,7 @@ public final class AppCoordinator: ObservableObject {
             secureInputChecker: secureInputChecker,
             globalCorrectionMode: settingsStore.globalCorrectionMode,
             autoLearnEnabled: settingsStore.autoLearnEnabled,
-            autoLearnManager: autoLearnManager,
-            selfBundleIdentifier: selfBundleIdentifier
+            autoLearnManager: autoLearnManager
         )
     }
 
@@ -727,8 +725,7 @@ public final class AppCoordinator: ObservableObject {
         secureInputChecker: any SecureInputChecking,
         globalCorrectionMode: CorrectionMode,
         autoLearnEnabled: Bool,
-        autoLearnManager: AutoLearnManager,
-        selfBundleIdentifier: String?
+        autoLearnManager: AutoLearnManager
     ) -> KeyPipelineController {
         let thaiFilter = TrieFilter(
             lexicon: thaiLexicon,
@@ -759,8 +756,7 @@ public final class AppCoordinator: ObservableObject {
             decider: decider,
             globalCorrectionMode: globalCorrectionMode,
             autoLearnEnabled: autoLearnEnabled,
-            autoLearnManager: autoLearnManager,
-            selfBundleIdentifier: selfBundleIdentifier
+            autoLearnManager: autoLearnManager
         )
     }
 

@@ -12,23 +12,26 @@ import VoiceKit
 
 @main
 @MainActor
-final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: AppCoordinator?
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
-    private var popoverHostingController: NSHostingController<AnyView>?
-    private var contextMenu: NSMenu?
-    private var popoverGlobalMonitor: Any?
-    private var popoverLocalMonitor: Any?
-    private var popoverResignObserver: NSObjectProtocol?
-    private var previousExternalApp: NSRunningApplication?
-    private var deferredPopoverActionTask: Task<Void, Never>?
     private let statusBarIconLoader = StatusBarIconLoader()
     private var settingsWindowController: SettingsWindowController?
     private var onboardingWindowController: OnboardingWindowController?
     private var voiceHUDController: VoiceHUDController?
     private var cancellables: Set<AnyCancellable> = []
     private var startupErrorMessage: String?
+
+    private var statusSummaryItem: NSMenuItem?
+    private var languageItem: NSMenuItem?
+    private var voiceStatusItem: NSMenuItem?
+    private var warningItem: NSMenuItem?
+    private var autoModeItem: NSMenuItem?
+    private var manualModeItem: NSMenuItem?
+    private var disabledModeItem: NSMenuItem?
+    private var undoItem: NSMenuItem?
+    private var perAppSubmenuItem: NSMenuItem?
+    private var perAppMenu: NSMenu?
 
     static func main() {
         let app = NSApplication.shared
@@ -72,8 +75,7 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         }
 
         setupStatusItem()
-        setupPopover()
-        refreshStatusItemAppearance()
+        refreshMenuState()
 
         let noAutoOpen = ProcessInfo.processInfo.environment["TIDALTYPE_NO_UI_AUTO_OPEN"] == "1"
         if !noAutoOpen, let coordinator {
@@ -86,10 +88,6 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
-        deferredPopoverActionTask?.cancel()
-        deferredPopoverActionTask = nil
-        removePopoverDismissMonitors()
-        popover?.performClose(nil)
         voiceHUDController?.hide()
         coordinator?.stop()
     }
@@ -99,7 +97,7 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 Task { @MainActor in
-                    self?.refreshStatusItemAppearance()
+                    self?.refreshMenuState()
                 }
             }
             .store(in: &cancellables)
@@ -115,14 +113,74 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = item.button {
-            button.target = self
-            button.action = #selector(handleStatusItemClick(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.imagePosition = .imageLeading
-        }
-
         let menu = NSMenu()
+
+        let summary = NSMenuItem(title: "TidalType: Starting", action: nil, keyEquivalent: "")
+        summary.isEnabled = false
+        menu.addItem(summary)
+        self.statusSummaryItem = summary
+
+        let lang = NSMenuItem(title: "Input Source: EN", action: nil, keyEquivalent: "")
+        lang.isEnabled = false
+        menu.addItem(lang)
+        self.languageItem = lang
+
+        let voice = NSMenuItem(title: "Voice Typing: Ready", action: nil, keyEquivalent: "")
+        voice.isEnabled = false
+        menu.addItem(voice)
+        self.voiceStatusItem = voice
+
+        let warning = NSMenuItem(
+            title: "Accessibility Permission Required...",
+            action: #selector(openOnboardingAction(_:)),
+            keyEquivalent: ""
+        )
+        warning.target = self
+        warning.isHidden = true
+        menu.addItem(warning)
+        self.warningItem = warning
+
+        menu.addItem(.separator())
+
+        let autoItem = NSMenuItem(title: "Automatic", action: #selector(selectAutomaticMode(_:)), keyEquivalent: "")
+        autoItem.target = self
+        menu.addItem(autoItem)
+        self.autoModeItem = autoItem
+
+        let manualItem = NSMenuItem(title: "Manual Only", action: #selector(selectManualMode(_:)), keyEquivalent: "")
+        manualItem.target = self
+        menu.addItem(manualItem)
+        self.manualModeItem = manualItem
+
+        let disabledItem = NSMenuItem(title: "Disabled", action: #selector(selectDisabledMode(_:)), keyEquivalent: "")
+        disabledItem.target = self
+        menu.addItem(disabledItem)
+        self.disabledModeItem = disabledItem
+
+        let cycleItem = NSMenuItem(title: "Cycle Mode", action: #selector(cycleModeAction(_:)), keyEquivalent: "")
+        cycleItem.target = self
+        menu.addItem(cycleItem)
+
+        menu.addItem(.separator())
+
+        let convertItem = NSMenuItem(title: "Convert Selection / Word", action: #selector(manualConvertAction(_:)), keyEquivalent: "")
+        convertItem.target = self
+        menu.addItem(convertItem)
+
+        let undoItem = NSMenuItem(title: "Undo Last Correction", action: #selector(undoLastCorrectionAction(_:)), keyEquivalent: "")
+        undoItem.target = self
+        menu.addItem(undoItem)
+        self.undoItem = undoItem
+
+        let perAppMenu = NSMenu()
+        let perAppItem = NSMenuItem(title: "Per-App Rule", action: nil, keyEquivalent: "")
+        perAppItem.submenu = perAppMenu
+        menu.addItem(perAppItem)
+        self.perAppSubmenuItem = perAppItem
+        self.perAppMenu = perAppMenu
+
+        menu.addItem(.separator())
+
         let settingsItem = NSMenuItem(title: "Settings...", action: #selector(openSettingsAction(_:)), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -136,326 +194,177 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
         let quitItem = NSMenuItem(title: "Quit TidalType", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
-        self.contextMenu = menu
+        item.menu = menu
         self.statusItem = item
     }
 
-    private func setupPopover() {
-        let popover = NSPopover()
-        popover.behavior = .applicationDefined
-        popover.animates = true
-        popover.delegate = self
-
-        let rootView: AnyView
-        if let coordinator {
-            rootView = AnyView(
-                StatusBarPopoverView(
-                    coordinator: coordinator,
-                    startupErrorMessage: startupErrorMessage,
-                    onConvertAction: { [weak self] in
-                        self?.performDeferredAfterClosingPopover {
-                            _ = self?.coordinator?.manualConvert()
-                        }
-                    },
-                    onUndoAction: { [weak self] in
-                        self?.performDeferredAfterClosingPopover {
-                            _ = self?.coordinator?.undoLastCorrection()
-                        }
-                    },
-                    onOpenSettings: { [weak self] in
-                        self?.closePopover()
-                        self?.openSettingsWindow()
-                    },
-                    onOpenPermissions: { [weak self] in
-                        self?.closePopover()
-                        self?.openOnboardingAction(nil)
-                    },
-                    onWarningAction: { [weak self] in
-                        self?.closePopover()
-                        self?.handleWarningButtonAction()
-                    },
-                    onQuit: {
-                        NSApplication.shared.terminate(nil)
-                    }
-                )
-            )
-        } else {
-            rootView = AnyView(
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("TidalType: Unavailable")
-                        .font(.headline)
-                    if let startupErrorMessage {
-                        Text(startupErrorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Spacer()
-                        Button("Quit") {
-                            NSApplication.shared.terminate(nil)
-                        }
-                    }
-                }
-                .padding(16)
-                .frame(width: 280)
-            )
-        }
-
-        let hosting = NSHostingController(rootView: rootView)
-        hosting.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = hosting
-
-        self.popoverHostingController = hosting
-        self.popover = popover
-    }
-
-    @objc private func handleStatusItemClick(_ sender: Any?) {
-        _ = sender
-        guard let button = statusItem?.button else { return }
-
-        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
-            closePopover()
-            if let contextMenu {
-                contextMenu.popUp(
-                    positioning: nil,
-                    at: NSPoint(x: 0, y: button.bounds.height + 4),
-                    in: button
-                )
-            }
-            return
-        }
-
-        togglePopover(relativeTo: button)
-    }
-
-    private func togglePopover(relativeTo button: NSStatusBarButton) {
-        guard let popover else { return }
-        if popover.isShown {
-            closePopover()
-            return
-        }
-
-        deferredPopoverActionTask?.cancel()
-        deferredPopoverActionTask = nil
-
-        let selfBundle = Bundle.main.bundleIdentifier
-        if let frontmost = NSWorkspace.shared.frontmostApplication,
-           frontmost.bundleIdentifier != selfBundle {
-            previousExternalApp = frontmost
-        }
-
-        coordinator?.refreshStatus()
-        refreshStatusItemAppearance()
-
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
-        installPopoverDismissMonitors()
-    }
-
-    private func closePopover() {
-        removePopoverDismissMonitors()
-        if popover?.isShown == true {
-            popover?.performClose(nil)
-        }
-    }
-
-    private func resolveExternalTargetApp() -> NSRunningApplication? {
-        let selfBundle = Bundle.main.bundleIdentifier
-        if let lastExternal = coordinator?.lastExternalBundleIdentifier,
-           !lastExternal.isEmpty,
-           lastExternal != selfBundle {
-            if let cached = previousExternalApp,
-               !cached.isTerminated,
-               cached.bundleIdentifier == lastExternal {
-                return cached
-            }
-            return NSRunningApplication
-                .runningApplications(withBundleIdentifier: lastExternal)
-                .first { !$0.isTerminated }
-        }
-        if let cached = previousExternalApp,
-           !cached.isTerminated,
-           cached.bundleIdentifier != selfBundle {
-            return cached
-        }
-        return nil
-    }
-
-    private func performDeferredAfterClosingPopover(_ action: @escaping @MainActor () -> Void) {
-        deferredPopoverActionTask?.cancel()
-        let targetApp = resolveExternalTargetApp()
-        let selfBundle = Bundle.main.bundleIdentifier
-        closePopover()
-
-        deferredPopoverActionTask = Task { @MainActor [weak self] in
-            if let targetApp, !targetApp.isTerminated {
-                let targetPID = targetApp.processIdentifier
-                let targetBundle = targetApp.bundleIdentifier
-                NSApp.yieldActivation(to: targetApp)
-                targetApp.activate()
-                let deadline = ContinuousClock.now + .milliseconds(300)
-                while !Task.isCancelled && ContinuousClock.now < deadline {
-                    let frontmostMatches = NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
-                    let storeMatches = targetBundle == nil
-                        || self?.coordinator?.perAppRuleStore.activeBundleIdentifier == targetBundle
-                    if frontmostMatches && storeMatches {
-                        break
-                    }
-                    try? await Task.sleep(for: .milliseconds(15))
-                }
-            } else {
-                NSApp.hide(nil)
-                let deadline = ContinuousClock.now + .milliseconds(300)
-                while !Task.isCancelled && ContinuousClock.now < deadline {
-                    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != selfBundle {
-                        break
-                    }
-                    try? await Task.sleep(for: .milliseconds(15))
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-            self?.deferredPopoverActionTask = nil
-            // Never run convert/undo while TidalType itself is still frontmost.
-            if let selfBundle,
-               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == selfBundle {
-                return
-            }
-            action()
-        }
-    }
-
-    private func installPopoverDismissMonitors() {
-        removePopoverDismissMonitors()
-
-        popoverGlobalMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.closePopover()
-            }
-        }
-
-        popoverLocalMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.keyDown, .leftMouseDown, .rightMouseDown]
-        ) { [weak self] event in
-            guard let self, let popover = self.popover, popover.isShown else {
-                return event
-            }
-            if event.type == .keyDown && event.keyCode == 53 {
-                self.closePopover()
-                return nil
-            }
-            if event.type == .leftMouseDown || event.type == .rightMouseDown {
-                let popoverWindow = popover.contentViewController?.view.window
-                let statusButtonWindow = self.statusItem?.button?.window
-                if event.window !== popoverWindow && event.window !== statusButtonWindow {
-                    self.closePopover()
-                }
-            }
-            return event
-        }
-
-        popoverResignObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: NSApp,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.closePopover()
-            }
-        }
-    }
-
-    private func removePopoverDismissMonitors() {
-        if let monitor = popoverGlobalMonitor {
-            NSEvent.removeMonitor(monitor)
-            popoverGlobalMonitor = nil
-        }
-        if let monitor = popoverLocalMonitor {
-            NSEvent.removeMonitor(monitor)
-            popoverLocalMonitor = nil
-        }
-        if let observer = popoverResignObserver {
-            NotificationCenter.default.removeObserver(observer)
-            popoverResignObserver = nil
-        }
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        _ = notification
-        if popover?.isShown != true {
-            removePopoverDismissMonitors()
-        }
-    }
-
-    private func refreshStatusItemAppearance() {
-        guard let button = statusItem?.button else { return }
+    private func refreshMenuState() {
         guard let coordinator else {
-            button.image = statusBarIconLoader.image(for: .warning, accessibilityDescription: "TidalType Unavailable")
-            button.title = " TT"
+            statusItem?.button?.title = "TT"
+            statusSummaryItem?.title = startupErrorMessage ?? "TidalType: Unavailable"
             return
         }
 
-        let selfBundle = Bundle.main.bundleIdentifier
-        let candidateBundle = coordinator.lastExternalBundleIdentifier ?? coordinator.activeBundleIdentifier
-        let targetBundle = (candidateBundle != selfBundle) ? candidateBundle : nil
-        let presentedEffectiveMode = targetBundle.map {
-            coordinator.perAppRuleStore.resolvedCorrectionMode(
-                for: $0,
-                globalMode: coordinator.correctionMode
-            )
-        } ?? coordinator.effectiveMode
+        let modeTitle: String
+        switch coordinator.effectiveMode {
+        case .automatic:
+            modeTitle = "Automatic"
+        case .manual:
+            modeTitle = "Manual"
+        case .disabled:
+            modeTitle = "Disabled"
+        }
 
-        let presentation = StatusBarPresentation.make(
-            effectiveMode: presentedEffectiveMode,
-            currentLanguage: coordinator.currentLanguage,
-            accessibilityGranted: coordinator.accessibilityGranted,
-            isEventTapActive: coordinator.isEventTapActive,
-            microphoneStatus: coordinator.microphoneStatus,
-            hasStoredAPIKey: coordinator.hasStoredAPIKey,
-            voiceState: coordinator.voiceState,
-            pushToTalkBinding: coordinator.hotkeyBindings[.pushToTalk] ?? .defaultPushToTalk,
-            manualConvertBinding: coordinator.hotkeyBindings[.manualConvert] ?? .defaultManualConvert,
-            lastCorrectionSummary: coordinator.lastCorrectionSummary,
-            autoLearnEnabled: coordinator.autoLearnEnabled,
-            userWordCount: coordinator.englishUserWords.count + coordinator.thaiUserWords.count,
-            targetAppBundleID: targetBundle,
-            targetAppDisplayName: nil,
-            targetAppRuleMode: nil,
-            selfBundleID: selfBundle
-        )
+        let langTag = coordinator.currentLanguage == .thai ? "TH" : "EN"
+        let hasWarning = !coordinator.accessibilityGranted || !coordinator.isEventTapActive
+        let iconKind: StatusBarIconKind
+        let statusTitle: String
+        let accessibilityDesc: String
 
-        button.image = statusBarIconLoader.image(
-            for: presentation.iconKind,
-            accessibilityDescription: presentation.accessibilityDescription
-        )
-        button.imagePosition = .imageLeading
-        button.title = presentation.statusBarTitle
+        switch coordinator.voiceState {
+        case .connecting:
+            iconKind = .listening
+            statusTitle = " \(langTag) (Voice)"
+            accessibilityDesc = "TidalType Voice Connecting"
+        case .listening:
+            iconKind = .listening
+            statusTitle = " \(langTag) (Rec)"
+            accessibilityDesc = "TidalType Voice Listening"
+        case .finishing:
+            iconKind = .listening
+            statusTitle = " \(langTag) (Voice)"
+            accessibilityDesc = "TidalType Voice Finishing"
+        case .idle, .error:
+            if hasWarning {
+                iconKind = .warning
+            } else if coordinator.effectiveMode == .disabled {
+                iconKind = .disabled
+            } else {
+                iconKind = .idle
+            }
+            statusTitle = " \(langTag)"
+            accessibilityDesc = "TidalType"
+        }
+
+        if let button = statusItem?.button {
+            button.image = statusBarIconLoader.image(for: iconKind, accessibilityDescription: accessibilityDesc)
+            button.imagePosition = .imageLeading
+            button.title = statusTitle
+        }
+
+        let tapLabel = coordinator.isEventTapActive ? "Active" : "Tap Inactive"
+        statusSummaryItem?.title = "Mode: \(modeTitle) (\(tapLabel))"
+        languageItem?.title = "Input Source: \(coordinator.currentLanguage == .thai ? "Thai" : "English")"
+        voiceStatusItem?.title = voiceMenuLabel(for: coordinator)
+        warningItem?.isHidden = !hasWarning
+        if !coordinator.accessibilityGranted {
+            warningItem?.title = "Grant Accessibility Permission..."
+        } else if !coordinator.isEventTapActive {
+            warningItem?.title = "Restart Input Monitor..."
+        }
+
+        autoModeItem?.state = coordinator.correctionMode == .automatic ? .on : .off
+        manualModeItem?.state = coordinator.correctionMode == .manual ? .on : .off
+        disabledModeItem?.state = coordinator.correctionMode == .disabled ? .on : .off
+
+        if let summary = coordinator.lastCorrectionSummary {
+            undoItem?.title = "Undo Last Correction (\(summary))"
+        } else {
+            undoItem?.title = "Undo Last Correction"
+        }
+
+        rebuildPerAppSubmenu(coordinator)
     }
 
-    private func handleWarningButtonAction() {
-        guard let coordinator else { return }
-        if !coordinator.accessibilityGranted {
-            coordinator.refreshStatus()
-            openOnboardingWindow()
-        } else if !coordinator.isEventTapActive {
-            coordinator.restartPipeline()
-        } else {
-            openOnboardingWindow()
+    private func voiceMenuLabel(for coordinator: AppCoordinator) -> String {
+        switch coordinator.voiceState {
+        case .idle:
+            if !coordinator.hasStoredAPIKey {
+                return "Voice Typing: API Key Not Set"
+            }
+            if coordinator.microphoneStatus != .authorized {
+                return "Voice Typing: Microphone Permission Needed"
+            }
+            return HotkeyDisplayCopy.menuVoiceReadyLabel(
+                pushToTalkBinding: coordinator.hotkeyBindings[.pushToTalk] ?? .defaultPushToTalk
+            )
+        case .connecting:
+            return "Voice Typing: Connecting..."
+        case .listening:
+            return "Voice Typing: Listening"
+        case .finishing:
+            return "Voice Typing: Finishing..."
+        case let .error(message):
+            return "Voice Typing: Error (\(message))"
         }
+    }
+
+    private func rebuildPerAppSubmenu(_ coordinator: AppCoordinator) {
+        guard let perAppMenu, let perAppSubmenuItem else { return }
+        perAppMenu.removeAllItems()
+
+        let targetBundle = coordinator.lastExternalBundleIdentifier ?? coordinator.activeBundleIdentifier
+        guard let targetBundle, !targetBundle.isEmpty else {
+            perAppSubmenuItem.title = "Per-App Rule (No Active App)"
+            let noneItem = NSMenuItem(title: "Switch to another app first", action: nil, keyEquivalent: "")
+            noneItem.isEnabled = false
+            perAppMenu.addItem(noneItem)
+            return
+        }
+
+        perAppSubmenuItem.title = "Rule for \(targetBundle)"
+        let currentRuleMode = coordinator.perAppRuleStore.rule(forBundleIdentifier: targetBundle)?.correctionMode
+
+        let options: [(String, CorrectionMode?)] = [
+            ("Follow Global Mode", nil),
+            ("Automatic", .automatic),
+            ("Manual Only", .manual),
+            ("Disabled", .disabled),
+        ]
+
+        for (title, mode) in options {
+            let item = NSMenuItem(title: title, action: #selector(applyQuickPerAppRule(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = QuickPerAppRuleSelection(bundleIdentifier: targetBundle, mode: mode)
+            item.state = (currentRuleMode == mode) ? .on : .off
+            perAppMenu.addItem(item)
+        }
+    }
+
+    @objc private func selectAutomaticMode(_ sender: Any?) {
+        coordinator?.setCorrectionMode(.automatic)
+    }
+
+    @objc private func selectManualMode(_ sender: Any?) {
+        coordinator?.setCorrectionMode(.manual)
+    }
+
+    @objc private func selectDisabledMode(_ sender: Any?) {
+        coordinator?.setCorrectionMode(.disabled)
+    }
+
+    @objc private func cycleModeAction(_ sender: Any?) {
+        coordinator?.cycleCorrectionMode()
+    }
+
+    @objc private func manualConvertAction(_ sender: Any?) {
+        _ = coordinator?.manualConvert()
+    }
+
+    @objc private func undoLastCorrectionAction(_ sender: Any?) {
+        _ = coordinator?.undoLastCorrection()
+    }
+
+    @objc private func applyQuickPerAppRule(_ sender: NSMenuItem) {
+        guard let selection = sender.representedObject as? QuickPerAppRuleSelection else { return }
+        coordinator?.setQuickPerAppMode(selection.mode, for: selection.bundleIdentifier)
     }
 
     @objc private func openSettingsAction(_ sender: Any?) {
-        _ = sender
-        closePopover()
         openSettingsWindow()
     }
 
     @objc private func openOnboardingAction(_ sender: Any?) {
-        _ = sender
-        closePopover()
         if let coordinator {
             if !coordinator.accessibilityGranted {
                 coordinator.refreshStatus()
@@ -482,5 +391,15 @@ final class TidalTypeAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDele
             onboardingWindowController = OnboardingWindowController(coordinator: coordinator)
         }
         onboardingWindowController?.showAndActivate()
+    }
+}
+
+private final class QuickPerAppRuleSelection: NSObject {
+    let bundleIdentifier: String
+    let mode: CorrectionMode?
+
+    init(bundleIdentifier: String, mode: CorrectionMode?) {
+        self.bundleIdentifier = bundleIdentifier
+        self.mode = mode
     }
 }
