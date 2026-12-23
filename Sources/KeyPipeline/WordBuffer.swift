@@ -179,6 +179,9 @@ public final class WordBuffer: @unchecked Sendable {
     private var _lastPreservedPrefix = ""
     private var _lastLockedClosingUndoContext: LockedClosingDelimiterUndoContext?
     private var _lastSwitchableWord: SwitchableWordSnapshot?
+    private var _thaiLaughRunActive = false
+    private var _thaiLaughRunLength = 0
+    private var _exactThaiMatchLengths: [Int] = []
     private let mapper = LayoutMapper()
 
     public let thaiFilter: TrieFilter
@@ -240,13 +243,65 @@ public final class WordBuffer: @unchecked Sendable {
     public func clearSwitchableWord() {
         lock.lock()
         _lastSwitchableWord = nil
+        _thaiLaughRunActive = false
+        _thaiLaughRunLength = 0
         lock.unlock()
     }
 
     public func restoreSwitchableWord(_ snapshot: SwitchableWordSnapshot?) {
         lock.lock()
         _lastSwitchableWord = snapshot
+        _thaiLaughRunActive = false
+        _thaiLaughRunLength = 0
         lock.unlock()
+    }
+
+    public var isInThaiLaughRun: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _thaiLaughRunActive
+    }
+
+    @discardableResult
+    public func recordReplayedThaiLaughDigit() -> (original: String, replacement: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _thaiLaughRunActive else { return nil }
+        _thaiLaughRunLength += 1
+        let fullOriginal = String(repeating: "ถ", count: _thaiLaughRunLength)
+        let fullReplacement = String(repeating: "5", count: _thaiLaughRunLength)
+        _lastSwitchableWord = SwitchableWordSnapshot(
+            rawText: fullReplacement,
+            thaiText: fullOriginal,
+            englishText: fullReplacement,
+            currentLanguage: .thai,
+            trailingSpaceCount: 0,
+            wasAutoCorrected: true,
+            autoCorrectedFromText: fullOriginal,
+            precedingScalar: nil,
+            isSameLanguageToggle: true
+        )
+        return (original: fullOriginal, replacement: fullReplacement)
+    }
+
+    public func rollbackReplayedThaiLaughDigit() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _thaiLaughRunActive, _thaiLaughRunLength > 3 else { return }
+        _thaiLaughRunLength -= 1
+        let fullOriginal = String(repeating: "ถ", count: _thaiLaughRunLength)
+        let fullReplacement = String(repeating: "5", count: _thaiLaughRunLength)
+        _lastSwitchableWord = SwitchableWordSnapshot(
+            rawText: fullReplacement,
+            thaiText: fullOriginal,
+            englishText: fullReplacement,
+            currentLanguage: .thai,
+            trailingSpaceCount: 0,
+            wasAutoCorrected: true,
+            autoCorrectedFromText: fullOriginal,
+            precedingScalar: nil,
+            isSameLanguageToggle: true
+        )
     }
 
     public var scalarCount: Int {
@@ -358,6 +413,12 @@ public final class WordBuffer: @unchecked Sendable {
             return .none
 
         case .backspace:
+            if _thaiLaughRunActive {
+                _thaiLaughRunActive = false
+                _thaiLaughRunLength = 0
+                _lastSwitchableWord = nil
+                return .none
+            }
             if _isOverflowed {
                 return .none
             }
@@ -524,6 +585,43 @@ public final class WordBuffer: @unchecked Sendable {
                 resetLocked(precedingScalar: nil)
                 return .none
             }
+            if _thaiLaughRunActive {
+                if correctionMode == .automatic,
+                   currentLanguage == .thai,
+                   translated.rawScalar.value == 0x0E16,
+                   translated.englishScalar.value == 0x35 {
+                    _thaiLaughRunLength += 1
+                    let fullOriginal = String(repeating: "ถ", count: _thaiLaughRunLength)
+                    let fullReplacement = String(repeating: "5", count: _thaiLaughRunLength)
+                    _lastLockedClosingUndoContext = LockedClosingDelimiterUndoContext(
+                        fullOriginalRawText: fullOriginal,
+                        fullReplacementText: fullReplacement,
+                        originalLanguage: .thai,
+                        preservedPrefix: ""
+                    )
+                    _lastSwitchableWord = SwitchableWordSnapshot(
+                        rawText: fullReplacement,
+                        thaiText: fullOriginal,
+                        englishText: fullReplacement,
+                        currentLanguage: .thai,
+                        trailingSpaceCount: 0,
+                        wasAutoCorrected: true,
+                        autoCorrectedFromText: fullOriginal,
+                        precedingScalar: nil,
+                        isSameLanguageToggle: true
+                    )
+                    return .replace(
+                        targetLanguage: .thai,
+                        original: "ถ",
+                        replacement: "5",
+                        trailingText: "",
+                        backspaceCount: 1,
+                        atWordBoundary: false
+                    )
+                }
+                _thaiLaughRunActive = false
+                _thaiLaughRunLength = 0
+            }
             if _lockedDirectionUntilBoundary,
                let lockedTo = _lockedToLanguage,
                currentLanguage != lockedTo {
@@ -582,6 +680,37 @@ public final class WordBuffer: @unchecked Sendable {
             )
             guard correctionMode == .automatic else {
                 return .none
+            }
+            if currentLanguage == .thai,
+               hasTrailingThaiLaughTripleLocked(),
+               (_rawScalars.count - 3) >= (_exactThaiMatchLengths.last ?? 0),
+               !thaiFilter.isExactMatch,
+               !thaiFilter.isExactPrefixMatch,
+               !thaiFilter.containsExactSingleWord("ถถถ"),
+               !englishFilter.isExactMatch,
+               !englishFilter.isExactPrefixMatch {
+                resetLocked(precedingScalar: nil, clearSwitchableWord: false)
+                _thaiLaughRunActive = true
+                _thaiLaughRunLength = 3
+                _lastSwitchableWord = SwitchableWordSnapshot(
+                    rawText: "555",
+                    thaiText: "ถถถ",
+                    englishText: "555",
+                    currentLanguage: .thai,
+                    trailingSpaceCount: 0,
+                    wasAutoCorrected: true,
+                    autoCorrectedFromText: "ถถถ",
+                    precedingScalar: nil,
+                    isSameLanguageToggle: true
+                )
+                return .replace(
+                    targetLanguage: .thai,
+                    original: "ถถถ",
+                    replacement: "555",
+                    trailingText: "",
+                    backspaceCount: 3,
+                    atWordBoundary: false
+                )
             }
             let raw = String(_rawScalars)
             let thai = String(_thaiScalars)
@@ -650,6 +779,8 @@ public final class WordBuffer: @unchecked Sendable {
         defer { lock.unlock() }
         _lastPreservedPrefix = ""
         _lastLockedClosingUndoContext = nil
+        _thaiLaughRunActive = false
+        _thaiLaughRunLength = 0
         if _rawScalars.isEmpty {
             guard var snap = _lastSwitchableWord else {
                 return .none
@@ -829,11 +960,30 @@ public final class WordBuffer: @unchecked Sendable {
         _precedingScalar = precedingScalar
         _lastPreservedPrefix = ""
         _lastLockedClosingUndoContext = nil
+        _thaiLaughRunActive = false
+        _thaiLaughRunLength = 0
+        _exactThaiMatchLengths.removeAll(keepingCapacity: true)
         if clearSwitchableWord {
             _lastSwitchableWord = nil
         }
         thaiFilter.reset()
         englishFilter.reset()
+    }
+
+    private func hasTrailingThaiLaughTripleLocked() -> Bool {
+        guard _rawScalars.count >= 3, _rawScalars.count == _englishScalars.count else {
+            return false
+        }
+        var rawIdx = _rawScalars.endIndex
+        var engIdx = _englishScalars.endIndex
+        for _ in 0..<3 {
+            rawIdx = _rawScalars.index(before: rawIdx)
+            engIdx = _englishScalars.index(before: engIdx)
+            guard _rawScalars[rawIdx].value == 0x0E16 && _englishScalars[engIdx].value == 0x35 else {
+                return false
+            }
+        }
+        return true
     }
 
     private func seedAfterMidWordReplaceLocked(
@@ -859,6 +1009,9 @@ public final class WordBuffer: @unchecked Sendable {
         }
 
         _isOverflowed = false
+        _thaiLaughRunActive = false
+        _thaiLaughRunLength = 0
+        _exactThaiMatchLengths.removeAll(keepingCapacity: true)
         _lockedDirectionUntilBoundary = true
         _lockedFromLanguage = fromLanguage
         _lockedToLanguage = targetLanguage
@@ -889,6 +1042,9 @@ public final class WordBuffer: @unchecked Sendable {
             thaiFilter.appendScalar(thaiScalar, allowError: true, composible: true)
             englishFilter.appendScalar(englishScalar, allowError: true, composible: false)
         }
+        if targetLanguage == .thai && thaiFilter.isExactMatch {
+            _exactThaiMatchLengths.append(_rawScalars.count)
+        }
     }
 
     private func removeLastLocked(granularity: DeletionGranularity) {
@@ -915,6 +1071,9 @@ public final class WordBuffer: @unchecked Sendable {
         }
         thaiFilter.removeLast(count: popCount)
         englishFilter.removeLast(count: popCount)
+        while let lastExact = _exactThaiMatchLengths.last, lastExact > _rawScalars.count {
+            _exactThaiMatchLengths.removeLast()
+        }
         if _rawScalars.count < _lockedRunSeededScalarCount {
             _lockedRunOriginalRaw = nil
             _lockedRunReplacedText = nil
@@ -946,6 +1105,11 @@ public final class WordBuffer: @unchecked Sendable {
         _englishScalars.append(english)
         thaiFilter.appendScalar(effectiveThai, allowError: true, composible: true)
         englishFilter.appendScalar(english, allowError: true, composible: false)
+        if currentLanguage == .thai && thaiFilter.isExactMatch {
+            if _exactThaiMatchLengths.last != _rawScalars.count {
+                _exactThaiMatchLengths.append(_rawScalars.count)
+            }
+        }
     }
 
     private func evaluateBracketOpenFallbackLocked(

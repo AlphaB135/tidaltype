@@ -1481,6 +1481,8 @@ public final class KeyPipelineController: @unchecked Sendable {
                     return true
                 }
                 if let initialBuffered = drained {
+                    let buffer = ensureWordBufferInitialized()
+                    var absorbThaiLaughInBatch = (targetLanguage == .thai && currentActiveLanguage() == .thai && buffer.isInThaiLaughRun)
                     var switchReady: Bool?
                     func repostBatch(_ batch: [RawKeyEvent]) -> Bool {
                         guard !batch.isEmpty else { return true }
@@ -1508,6 +1510,15 @@ public final class KeyPipelineController: @unchecked Sendable {
                                 return false
                             }
                             if event.kind == .keyDown {
+                                if absorbThaiLaughInBatch,
+                                   tryAbsorbReplayedThaiLaughKey(
+                                       event,
+                                       buffer: buffer,
+                                       deletionGranularity: deletionGranularity
+                                   ) {
+                                    continue
+                                }
+                                absorbThaiLaughInBatch = false
                                 repostConsumedPhysicalKeyEvent(
                                     event,
                                     preferUnicodeForCurrentLanguage: !ready || previousLanguage != targetLanguage
@@ -1540,6 +1551,76 @@ public final class KeyPipelineController: @unchecked Sendable {
             }
             processWorkerKeyEvent(replayedEvent, sequence: replaySequence, isCancelled: isCancelled)
         }
+        return true
+    }
+
+    private func postReplayedUnicodeScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let units = Array(String(scalar).utf16)
+        guard let poster = recoveryPoster, !units.isEmpty else { return false }
+        let isSystemPoster = poster is SystemSyntheticEventPoster
+        do {
+            try poster.postUnicodeEvent(
+                utf16Units: units,
+                keyDown: true,
+                userData: SyntheticEventTag.recoveryReplay
+            )
+        } catch {
+            return false
+        }
+        if isSystemPoster {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        do {
+            try poster.postUnicodeEvent(
+                utf16Units: units,
+                keyDown: false,
+                userData: SyntheticEventTag.recoveryReplay
+            )
+        } catch {
+            try? poster.postKeyEvent(
+                virtualKey: 0,
+                keyDown: false,
+                flags: [],
+                userData: SyntheticEventTag.recoveryReplay
+            )
+        }
+        if isSystemPoster {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        return true
+    }
+
+    private func tryAbsorbReplayedThaiLaughKey(
+        _ event: RawKeyEvent,
+        buffer: WordBuffer,
+        deletionGranularity: DeletionGranularity
+    ) -> Bool {
+        guard event.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+              let translated = translator.translate(
+                  keyCode: event.keyCode,
+                  modifiers: event.modifiers,
+                  currentLanguage: .thai
+              ),
+              translated.rawScalar.value == 0x0E16,
+              translated.englishScalar.value == 0x35,
+              let updatedLaugh = buffer.recordReplayedThaiLaughDigit() else {
+            return false
+        }
+        guard postReplayedUnicodeScalar("5") else {
+            buffer.rollbackReplayedThaiLaughDigit()
+            return false
+        }
+        let updatedRecord = CorrectionRecord(
+            originalRawText: updatedLaugh.original,
+            replacementText: updatedLaugh.replacement,
+            originalLanguage: .thai,
+            targetLanguage: .thai,
+            learnedWord: nil,
+            leadingPreservedText: "",
+            trailingText: "",
+            deletionGranularity: deletionGranularity
+        )
+        undoManager.recordCorrection(updatedRecord)
         return true
     }
 
