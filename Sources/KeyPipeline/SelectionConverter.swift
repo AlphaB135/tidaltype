@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon
 import CoreGraphics
 import Foundation
+import LangEngine
 import LayoutKit
 
 public struct WordBeforeCaret: Equatable, Sendable {
@@ -91,20 +92,25 @@ public extension AccessibilitySelecting {
 
 public struct SystemSecureInputChecker: SecureInputChecking {
     private let axClient: any AccessibilitySelecting
+    private let carbonSecureInputProvider: @Sendable () -> Bool
 
-    public init(axClient: any AccessibilitySelecting = SystemAccessibilitySelecting()) {
+    public init(
+        axClient: any AccessibilitySelecting = SystemAccessibilitySelecting(),
+        carbonSecureInputProvider: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() }
+    ) {
         self.axClient = axClient
+        self.carbonSecureInputProvider = carbonSecureInputProvider
     }
 
     public func isSecureInputActive() -> Bool {
-        if IsSecureEventInputEnabled() {
+        if carbonSecureInputProvider() {
             return true
         }
         return axClient.isFocusedElementSecure()
     }
 
     public func isFastInProcessSecureInputActive() -> Bool? {
-        IsSecureEventInputEnabled() ? true : nil
+        carbonSecureInputProvider() ? true : nil
     }
 }
 
@@ -758,6 +764,15 @@ public final class SelectionConverter: @unchecked Sendable {
         }
 
         let converted = mapper.translateString(text, from: from, to: to)
+        if currentLanguage == .thai,
+           thaiLayout == .thaiKedmanee,
+           targetLanguage == .english,
+           let laughReplacement = CorrectionDecider.thaiLaughNumericReplacement(
+               rawBuffer: text,
+               englishBuffer: converted
+           ) {
+            return (converted: laughReplacement, targetLanguage: .thai)
+        }
         return (converted: converted, targetLanguage: targetLanguage)
     }
 
@@ -840,7 +855,7 @@ public final class SelectionConverter: @unchecked Sendable {
             return nil
         }
 
-        if let inputSourceController {
+        if targetLanguage != currentLanguage, let inputSourceController {
             let cancelled = isCancelled ?? { false }
             if Thread.isMainThread {
                 try inputSourceController.selectLanguage(targetLanguage)
@@ -888,7 +903,7 @@ public final class SelectionConverter: @unchecked Sendable {
             )
             switch axClient.writeSelectedTextOutcome(converted) {
             case .replaced:
-                if let inputSourceController {
+                if targetLanguage != currentLanguage, let inputSourceController {
                     let cancelled = isCancelled ?? { false }
                     if Thread.isMainThread {
                         try inputSourceController.selectLanguage(targetLanguage)
@@ -967,7 +982,7 @@ public final class SelectionConverter: @unchecked Sendable {
             return nil
         }
 
-        if let inputSourceController {
+        if targetLanguage != currentLanguage, let inputSourceController {
             let cancelled = isCancelled ?? { false }
             if Thread.isMainThread {
                 try inputSourceController.selectLanguage(targetLanguage)

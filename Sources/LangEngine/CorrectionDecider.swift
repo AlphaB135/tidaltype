@@ -159,6 +159,18 @@ public struct CorrectionDecider: Sendable {
             }
         }
 
+        // 3b. Thai laugh numeric pattern (Kedmanee `ถ` shares key `5`):
+        // At word boundary in Thai mode, convert `ถ{3,}` (e.g. `ถถถ`, `ถถถถ`, `(ถถถถ`) to
+        // matching-length `5{3,}` while keeping the active keyboard layout on `.thai` so the
+        // user can immediately keep typing Thai after `5555`.
+        if currentLanguage == .thai && atWordBoundary,
+           let laughReplacement = Self.thaiLaughNumericReplacement(
+               rawBuffer: rawBuffer,
+               englishBuffer: englishBuffer
+           ) {
+            return .switchAndReplace(target: .thai, original: rawBuffer, replacement: laughReplacement)
+        }
+
         // 4. Target language acceptance.
         guard otherSnap.isExactMatch || otherSnap.isCloseMatch else {
             return .none
@@ -221,6 +233,48 @@ public struct CorrectionDecider: Sendable {
     }
 
     // MARK: - Guards & Helpers
+
+    private static let trailingLaughPunctuation: Set<Unicode.Scalar> = [
+        ")", "]", "}", ">", "\"", "'",
+        ".", ",", "!", "?", ":", ";",
+        "\u{00BB}", "\u{2019}", "\u{201D}", "\u{300D}", "\u{300F}", "\u{FF09}", "\u{3011}", "\u{300B}",
+    ]
+
+    public static func thaiLaughNumericReplacement(
+        rawBuffer: String,
+        englishBuffer: String
+    ) -> String? {
+        let rawScalars = Array(rawBuffer.unicodeScalars)
+        let engScalars = Array(englishBuffer.unicodeScalars)
+        guard rawScalars.count == engScalars.count, rawScalars.count >= 3 else {
+            return nil
+        }
+
+        var startIndex = 0
+        while startIndex < rawScalars.count && TrieFilter.openPunctuationsOrQuotes.contains(rawScalars[startIndex]) {
+            startIndex += 1
+        }
+
+        var endIndex = rawScalars.count
+        while endIndex > startIndex && trailingLaughPunctuation.contains(rawScalars[endIndex - 1]) {
+            endIndex -= 1
+        }
+
+        let coreCount = endIndex - startIndex
+        guard coreCount >= 3 else {
+            return nil
+        }
+
+        for idx in startIndex..<endIndex {
+            guard rawScalars[idx].value == 0x0E16 && engScalars[idx].value == 0x35 else {
+                return nil
+            }
+        }
+
+        let leadingPrefix = String(String.UnicodeScalarView(rawScalars[0..<startIndex]))
+        let trailingSuffix = String(String.UnicodeScalarView(rawScalars[endIndex..<rawScalars.count]))
+        return leadingPrefix + String(repeating: "5", count: coreCount) + trailingSuffix
+    }
 
     private static func isNonWordNoiseToken(
         _ raw: String,

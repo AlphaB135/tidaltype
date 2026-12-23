@@ -149,7 +149,10 @@ public final class AppCoordinator: ObservableObject {
         self.allowTypoCorrection = settingsStore.allowTypoCorrection
         self.autoLearnEnabled = initialAutoLearn
         self.correctionNotificationsEnabled = settingsStore.correctionNotificationsEnabled
-        self.autoLearnManager = AutoLearnManager(isEnabled: initialAutoLearn)
+        self.autoLearnManager = AutoLearnManager(
+            isEnabled: initialAutoLearn,
+            storageURL: paths.autoLearnStateURL
+        )
         self.correctionMode = initialMode
         self.effectiveMode = initialMode
         self.hotkeyBindings = initialHotkeys
@@ -720,6 +723,9 @@ public final class AppCoordinator: ObservableObject {
                     _ = pipelineController.wordBuffer.thaiFilter.learnWord(word)
                     syncUserDictionaryWords()
                 }
+            }
+            if added {
+                autoLearnManager.clearPendingEntry(word: word, language: language)
             }
             statusMessage = nil
             return added

@@ -49,16 +49,9 @@ public enum AutoLearnValidator {
         return text
     }
 
-    public static func validate(
+    public static func validateLexicalForm(
         candidate: String,
-        language: Language,
-        thaiFilter: TrieFilter,
-        englishFilter: TrieFilter,
-        thaiUserDictionary: UserDictionary? = nil,
-        englishUserDictionary: UserDictionary? = nil,
-        thaiLayout: KeyboardLayoutID = .thaiKedmanee,
-        englishLayout: KeyboardLayoutID = .usQwerty,
-        mapper: LayoutMapper = LayoutMapper()
+        language: Language
     ) -> AutoLearnValidationResult {
         guard !candidate.isEmpty else {
             return .rejected(.emptyOrWhitespace)
@@ -85,7 +78,21 @@ public enum AutoLearnValidator {
 
         switch language {
         case .english:
-            guard scalars.allSatisfy({ $0.value >= 0x61 && $0.value <= 0x7A }) else {
+            // Allow lowercase ASCII letters plus digits (e.g. "gpt5", "v2ray", "ipv6", "5ga"),
+            // requiring at least one ASCII letter so pure numeric tokens ("5555", "1234") are
+            // never promoted into `user.en.txt`.
+            var hasLetter = false
+            for scalar in scalars {
+                let v = scalar.value
+                if v >= 0x61 && v <= 0x7A {
+                    hasLetter = true
+                } else if v >= 0x30 && v <= 0x39 {
+                    continue
+                } else {
+                    return .rejected(.invalidScript)
+                }
+            }
+            guard hasLetter else {
                 return .rejected(.invalidScript)
             }
 
@@ -99,6 +106,33 @@ public enum AutoLearnValidator {
             if containsDoubleSaraE(scalars) {
                 return .rejected(.invalidThaiStructure)
             }
+            // Never auto-learn repeated "ถ" laugh strings (`ถ{3,}`) into `user.th.txt`,
+            // which would shadow the `ถถถ+` -> `555+` Thai laugh replacement rule.
+            if scalars.allSatisfy({ $0.value == 0x0E16 }) {
+                return .rejected(.invalidThaiStructure)
+            }
+        }
+
+        return .accepted(normalizedWord: normalized, language: language)
+    }
+
+    public static func validate(
+        candidate: String,
+        language: Language,
+        thaiFilter: TrieFilter,
+        englishFilter: TrieFilter,
+        thaiUserDictionary: UserDictionary? = nil,
+        englishUserDictionary: UserDictionary? = nil,
+        thaiLayout: KeyboardLayoutID = .thaiKedmanee,
+        englishLayout: KeyboardLayoutID = .usQwerty,
+        mapper: LayoutMapper = LayoutMapper()
+    ) -> AutoLearnValidationResult {
+        let normalized: String
+        switch validateLexicalForm(candidate: candidate, language: language) {
+        case let .accepted(word, _):
+            normalized = word
+        case let .rejected(reason):
+            return .rejected(reason)
         }
 
         let targetFilter = (language == .thai) ? thaiFilter : englishFilter
@@ -156,27 +190,72 @@ public enum AutoLearnValidator {
 }
 
 public final class AutoLearnManager: @unchecked Sendable {
+    private struct SchemaVersionHeader: Decodable {
+        let version: Int
+    }
+
+    private struct PersistedEntry: Codable, Equatable {
+        let word: String
+        let language: Language
+        let count: Int
+    }
+
+    private struct PersistedState: Codable, Equatable {
+        let version: Int
+        let entries: [PersistedEntry]
+    }
+
+    private enum LoadedPersistenceState {
+        case loaded([(key: AutoLearnCandidateKey, count: Int)])
+        case unsupportedFutureVersion
+    }
+
+    private static let currentSchemaVersion = 1
+
     private let lock = NSLock()
+    private let persistenceLock = NSLock()
     public let confirmationThreshold: Int
     public let maxEntries: Int
+    public let storageURL: URL?
     private let mapper: LayoutMapper
+    private let persistenceDisabledForUnsupportedVersion: Bool
 
     private var _isEnabled: Bool
     private var pendingStaged: AutoLearnCandidateKey?
     private var hasActiveSwitchableCycle = false
     private var suppressToggleForCurrentWord = false
     private var confirmationEntries: [(key: AutoLearnCandidateKey, count: Int)] = []
+    private var writeSequence: UInt64 = 0
+    private var lastPersistedSequence: UInt64 = 0
 
     public init(
         isEnabled: Bool = true,
         confirmationThreshold: Int = 2,
         maxEntries: Int = 256,
-        mapper: LayoutMapper = LayoutMapper()
+        mapper: LayoutMapper = LayoutMapper(),
+        storageURL: URL? = nil
     ) {
         self._isEnabled = isEnabled
         self.confirmationThreshold = max(1, confirmationThreshold)
         self.maxEntries = max(1, maxEntries)
         self.mapper = mapper
+        self.storageURL = storageURL
+        if let storageURL {
+            switch Self.loadPersistedEntries(
+                from: storageURL,
+                confirmationThreshold: self.confirmationThreshold,
+                maxEntries: self.maxEntries
+            ) {
+            case let .loaded(entries):
+                self.confirmationEntries = entries
+                self.persistenceDisabledForUnsupportedVersion = false
+            case .unsupportedFutureVersion:
+                self.confirmationEntries = []
+                self.persistenceDisabledForUnsupportedVersion = true
+            }
+        } else {
+            self.persistenceDisabledForUnsupportedVersion = false
+        }
     }
 
     public var isEnabled: Bool {
@@ -315,34 +394,74 @@ public final class AutoLearnManager: @unchecked Sendable {
             return nil
         }
 
-        let newCount: Int
-        if let existingIndex = confirmationEntries.firstIndex(where: { $0.key == key }) {
-            let entry = confirmationEntries.remove(at: existingIndex)
-            newCount = entry.count + 1
-            confirmationEntries.append((key: key, count: newCount))
-        } else {
-            newCount = 1
-            if confirmationEntries.count >= maxEntries {
+        let existingIndex = confirmationEntries.firstIndex(where: { $0.key == key })
+        let newCount = (existingIndex.map { confirmationEntries[$0].count } ?? 0) + 1
+        let shouldPromote = newCount >= confirmationThreshold
+
+        if !shouldPromote {
+            if let existingIndex {
+                confirmationEntries.remove(at: existingIndex)
+            } else if confirmationEntries.count >= maxEntries {
                 confirmationEntries.removeFirst()
             }
             confirmationEntries.append((key: key, count: newCount))
-        }
+            writeSequence &+= 1
+            lock.unlock()
 
-        let shouldPromote = newCount >= confirmationThreshold
-        if shouldPromote, let promotedIndex = confirmationEntries.firstIndex(where: { $0.key == key }) {
-            confirmationEntries.remove(at: promotedIndex)
-        }
-        lock.unlock()
-
-        guard shouldPromote else {
+            persistLatestStateIfConfigured()
             return nil
         }
 
+        // Release lock before writing user dictionary / filter so confirmation state is only
+        // cleared from auto-learn-state.json after the promoted word is durably persisted.
+        lock.unlock()
+
         let targetFilter = (key.language == .thai) ? thaiFilter : englishFilter
         let targetUserDict = (key.language == .thai) ? thaiUserDictionary : englishUserDictionary
-        let dictAdded = (try? targetUserDict?.learnWord(key.word)) ?? false
+        var dictAdded = false
+        var dictWriteSucceeded = true
+        if let targetUserDict {
+            do {
+                dictAdded = try targetUserDict.learnWord(key.word)
+            } catch {
+                dictWriteSucceeded = false
+            }
+        }
         let filterAdded = targetFilter.learnWord(key.word)
+
+        if dictWriteSucceeded {
+            lock.lock()
+            let beforeCount = confirmationEntries.count
+            confirmationEntries.removeAll { $0.key == key }
+            let didMutate = (confirmationEntries.count != beforeCount)
+            if didMutate {
+                writeSequence &+= 1
+            }
+            lock.unlock()
+            if didMutate {
+                persistLatestStateIfConfigured()
+            }
+        }
+
         return (dictAdded || filterAdded) ? (word: key.word, language: key.language) : nil
+    }
+
+    public func clearPendingEntry(word: String, language: Language) {
+        let normalized = CompiledLexicon.normalizeWord(word)
+        guard !normalized.isEmpty else { return }
+        let key = AutoLearnCandidateKey(word: normalized, language: language)
+        lock.lock()
+        let beforeCount = confirmationEntries.count
+        confirmationEntries.removeAll { $0.key == key }
+        let didMutate = (confirmationEntries.count != beforeCount)
+        if didMutate {
+            writeSequence &+= 1
+        }
+        lock.unlock()
+
+        if didMutate {
+            persistLatestStateIfConfigured()
+        }
     }
 
     public func handleUndo(word: String, language: Language) {
@@ -351,10 +470,155 @@ public final class AutoLearnManager: @unchecked Sendable {
         pendingStaged = nil
         hasActiveSwitchableCycle = false
         suppressToggleForCurrentWord = false
+        var didMutate = false
         if !normalized.isEmpty {
             let key = AutoLearnCandidateKey(word: normalized, language: language)
+            let beforeCount = confirmationEntries.count
             confirmationEntries.removeAll { $0.key == key }
+            didMutate = (confirmationEntries.count != beforeCount)
+        }
+        if didMutate {
+            writeSequence &+= 1
         }
         lock.unlock()
+
+        if didMutate {
+            persistLatestStateIfConfigured()
+        }
+    }
+
+    // MARK: - Crash-Safe Persistence
+
+    private func snapshotPersistedEntriesLocked() -> [PersistedEntry] {
+        guard storageURL != nil else { return [] }
+        return confirmationEntries.map {
+            PersistedEntry(word: $0.key.word, language: $0.key.language, count: $0.count)
+        }
+    }
+
+    private func persistLatestStateIfConfigured() {
+        guard let storageURL, !persistenceDisabledForUnsupportedVersion else { return }
+        // Lock order is strictly `persistenceLock -> lock` (never reversed) so every disk
+        // flush captures the latest in-memory snapshot and cannot regress after a transient error.
+        persistenceLock.lock()
+        defer { persistenceLock.unlock() }
+
+        lock.lock()
+        let currentSequence = writeSequence
+        let entries = snapshotPersistedEntriesLocked()
+        lock.unlock()
+
+        guard currentSequence > lastPersistedSequence else { return }
+
+        let state = PersistedState(version: Self.currentSchemaVersion, entries: entries)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(state) else { return }
+
+        let fileManager = FileManager.default
+        let directory = storageURL.deletingLastPathComponent()
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let tempURL = directory.appendingPathComponent(
+                ".\(storageURL.lastPathComponent).tmp.\(UUID().uuidString)",
+                isDirectory: false
+            )
+            defer {
+                if fileManager.fileExists(atPath: tempURL.path) {
+                    try? fileManager.removeItem(at: tempURL)
+                }
+            }
+
+            let created = fileManager.createFile(atPath: tempURL.path, contents: nil)
+            guard created else { return }
+            let handle = try FileHandle(forWritingTo: tempURL)
+            do {
+                try handle.write(contentsOf: data)
+                try handle.synchronize()
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
+            }
+
+            if rename(tempURL.path, storageURL.path) == 0 {
+                lastPersistedSequence = currentSequence
+            }
+        } catch {
+            // Non-fatal: keep in-memory counts functional even if disk is temporarily read-only.
+        }
+    }
+
+    private static func loadPersistedEntries(
+        from url: URL,
+        confirmationThreshold: Int,
+        maxEntries: Int
+    ) -> LoadedPersistenceState {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: url.path) else {
+            return .loaded([])
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            return .loaded([])
+        }
+
+        let decoder = JSONDecoder()
+        guard let header = try? decoder.decode(SchemaVersionHeader.self, from: data) else {
+            quarantineCorruptFile(at: url, fileManager: fileManager)
+            return .loaded([])
+        }
+        if header.version > currentSchemaVersion {
+            // Preserve valid state created by a newer build untouched; run in-memory instead of quarantining.
+            return .unsupportedFutureVersion
+        }
+        guard header.version == currentSchemaVersion,
+              let decoded = try? decoder.decode(PersistedState.self, from: data) else {
+            quarantineCorruptFile(at: url, fileManager: fileManager)
+            return .loaded([])
+        }
+
+        var loaded: [(key: AutoLearnCandidateKey, count: Int)] = []
+        for entry in decoded.entries {
+            guard entry.count > 0,
+                  entry.count < confirmationThreshold,
+                  case let .accepted(normalized, _) = AutoLearnValidator.validateLexicalForm(
+                      candidate: entry.word,
+                      language: entry.language
+                  ) else {
+                continue
+            }
+            let key = AutoLearnCandidateKey(word: normalized, language: entry.language)
+            if let existingIdx = loaded.firstIndex(where: { $0.key == key }) {
+                let prev = loaded.remove(at: existingIdx)
+                loaded.append((key: key, count: max(prev.count, entry.count)))
+            } else {
+                loaded.append((key: key, count: entry.count))
+            }
+        }
+
+        if loaded.count > maxEntries {
+            loaded = Array(loaded.suffix(maxEntries))
+        }
+        return .loaded(loaded)
+    }
+
+    private static func quarantineCorruptFile(at url: URL, fileManager: FileManager) {
+        let epoch = Int(Date().timeIntervalSince1970)
+        let directory = url.deletingLastPathComponent()
+        var candidate = directory.appendingPathComponent(
+            "\(url.lastPathComponent).corrupt-\(epoch)",
+            isDirectory: false
+        )
+        if fileManager.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent(
+                "\(url.lastPathComponent).corrupt-\(epoch)-\(UUID().uuidString.prefix(8))",
+                isDirectory: false
+            )
+        }
+        try? fileManager.moveItem(at: url, to: candidate)
     }
 }

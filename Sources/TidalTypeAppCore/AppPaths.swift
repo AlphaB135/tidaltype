@@ -29,4 +29,8 @@ public struct AppPaths: Sendable, Equatable {
     public var perAppRulesURL: URL {
         appSupportDirectory.appendingPathComponent("per-app-rules.json", isDirectory: false)
     }
+
+    public var autoLearnStateURL: URL {
+        appSupportDirectory.appendingPathComponent("auto-learn-state.json", isDirectory: false)
+    }
 }

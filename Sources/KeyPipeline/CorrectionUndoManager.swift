@@ -105,7 +105,8 @@ public final class CorrectionUndoManager: @unchecked Sendable {
                 axOutcome = .unchangedFallbackSafe
             }
 
-            let previousLanguage = inputSourceController?.cachedOrCurrentLanguage() ?? record.targetLanguage
+            let observedLanguage = inputSourceController?.cachedOrCurrentLanguage()
+            let needsLanguageSwitch = (observedLanguage != record.originalLanguage)
 
             switch axOutcome {
             case .abortedDoNotFallback:
@@ -117,7 +118,7 @@ public final class CorrectionUndoManager: @unchecked Sendable {
                 return nil
             case .replaced:
                 textRestored = true
-                if let inputSourceController {
+                if needsLanguageSwitch, let inputSourceController {
                     let cancelled = isCancelled ?? { false }
                     if Thread.isMainThread {
                         try inputSourceController.selectLanguage(record.originalLanguage)
@@ -161,7 +162,7 @@ public final class CorrectionUndoManager: @unchecked Sendable {
                     )
                 }
                 func switchToOriginalLanguage() throws {
-                    guard let inputSourceController else { return }
+                    guard needsLanguageSwitch, let inputSourceController else { return }
                     let cancelled = isCancelled ?? { false }
                     if Thread.isMainThread {
                         try inputSourceController.selectLanguage(record.originalLanguage)
@@ -192,7 +193,7 @@ public final class CorrectionUndoManager: @unchecked Sendable {
                         finishEarlyAndReplayBuffered()
                         throw error
                     }
-                    if !Thread.isMainThread {
+                    if needsLanguageSwitch, !Thread.isMainThread {
                         _ = inputSourceController?.waitForPendingWorkerSwitch(
                             timeout: .milliseconds(120),
                             isCancelled: isCancelled ?? { false }
@@ -213,7 +214,9 @@ public final class CorrectionUndoManager: @unchecked Sendable {
                         textRestored = true
                     } catch {
                         finishEarlyAndReplayBuffered()
-                        if previousLanguage != record.originalLanguage, let inputSourceController {
+                        if let previousLanguage = observedLanguage,
+                           previousLanguage != record.originalLanguage,
+                           let inputSourceController {
                             if Thread.isMainThread {
                                 try? inputSourceController.selectLanguage(previousLanguage)
                             } else {
@@ -222,7 +225,7 @@ public final class CorrectionUndoManager: @unchecked Sendable {
                         }
                         throw error
                     }
-                    if !Thread.isMainThread {
+                    if needsLanguageSwitch, !Thread.isMainThread {
                         _ = inputSourceController?.waitForPendingWorkerSwitch(
                             timeout: .milliseconds(40),
                             isCancelled: isCancelled ?? { false }

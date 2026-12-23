@@ -1340,6 +1340,8 @@ struct LangEngineTests {
 
         // Thai hygiene rejection
         #expect(AutoLearnValidator.validate(candidate: "เเม่", language: .thai, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidThaiStructure))
+        #expect(AutoLearnValidator.validate(candidate: "ถถถ", language: .thai, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidThaiStructure))
+        #expect(AutoLearnValidator.validate(candidate: "ถถถถ", language: .thai, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidThaiStructure))
         #expect(AutoLearnValidator.validate(candidate: "ก\u{200B}ขค", language: .thai, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.emptyOrWhitespace))
         #expect(AutoLearnValidator.validate(candidate: "๑๒๓", language: .thai, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidScript))
         #expect(AutoLearnValidator.validate(candidate: "\u{0E48}กก", language: .thai, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidThaiStructure))
@@ -1348,14 +1350,23 @@ struct LangEngineTests {
         #expect(AutoLearnValidator.validate(candidate: "฿กก", language: .thai, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidScript))
         #expect(AutoLearnValidator.validate(candidate: "กก", language: .thai, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidLength))
 
-        // English hygiene rejection
+        // English hygiene: rejects short, overlong, pure numeric, punctuation, and alphanumeric cross-layout poison;
+        // accepts safe alphanumeric English identifiers with >= 1 letter (e.g. v2ray, gpt5, ipv6).
         #expect(AutoLearnValidator.validate(candidate: "ok", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidLength))
         #expect(AutoLearnValidator.validate(candidate: String(repeating: "a", count: 25), language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidLength))
-        #expect(AutoLearnValidator.validate(candidate: "v2ray", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidScript))
-        #expect(AutoLearnValidator.validate(candidate: "V2ray", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidScript))
+        #expect(AutoLearnValidator.validate(candidate: "5555", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidScript))
+        #expect(AutoLearnValidator.validate(candidate: "1234", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidScript))
+        #expect(AutoLearnValidator.validate(candidate: "v2ray", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .accepted(normalizedWord: "v2ray", language: .english))
+        #expect(AutoLearnValidator.validate(candidate: "V2ray", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .accepted(normalizedWord: "v2ray", language: .english))
+        #expect(AutoLearnValidator.validate(candidate: "GPT5", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .accepted(normalizedWord: "gpt5", language: .english))
+        #expect(AutoLearnValidator.validate(candidate: "5ga", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .accepted(normalizedWord: "5ga", language: .english))
         #expect(AutoLearnValidator.validate(candidate: "/stop", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidScript))
         #expect(AutoLearnValidator.validate(candidate: "a-b", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.invalidScript))
         #expect(AutoLearnValidator.validate(candidate: "foo bar", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.emptyOrWhitespace))
+
+        // Alphanumeric cross-layout poison ("4k8" -> "ภาค" on Kedmanee) is still blocked
+        let thWithPhak = TrieFilter(words: ["ภาค", "สวัสดี"])
+        #expect(AutoLearnValidator.validate(candidate: "4k8", language: .english, thaiFilter: thWithPhak, englishFilter: enFilter) == .rejected(.crossLayoutDictionaryCollision))
 
         // Already known in base or user dictionary
         #expect(AutoLearnValidator.validate(candidate: "hello", language: .english, thaiFilter: thFilter, englishFilter: enFilter) == .rejected(.alreadyKnownInTarget))
@@ -1468,6 +1479,140 @@ struct LangEngineTests {
             filter.appendScalar(s, allowError: false, composible: true)
         }
         #expect(filter.isExactMatch)
+    }
+
+    @Test("BAN-83: CorrectionDecider converts repeated Thai laugh ถ{3,} -> 5{3,} at word boundary keeping Thai layout")
+    func thaiLaughNumericReplacementRule() {
+        let thFilter = TrieFilter(words: ["สวัสดี", "รถถัง"])
+        let enFilter = TrieFilter(words: ["hello"])
+        let decider = CorrectionDecider()
+
+        func decide(raw: String, english: String, lang: Language = .thai, atWordBoundary: Bool) -> CorrectionDecision {
+            thFilter.reset()
+            enFilter.reset()
+            for s in raw.unicodeScalars {
+                thFilter.appendScalar(s, allowError: true, composible: true)
+            }
+            for s in english.unicodeScalars {
+                enFilter.appendScalar(s, allowError: true, composible: false)
+            }
+            return decider.decide(
+                thaiFilter: thFilter,
+                englishFilter: enFilter,
+                currentLanguage: lang,
+                rawBuffer: raw,
+                thaiBuffer: raw,
+                englishBuffer: english,
+                prefixWhitelist: [],
+                atWordBoundary: atWordBoundary
+            )
+        }
+
+        // At word boundary in Thai mode: 3+ repeated ถ converts to matching-length 5s and stays .thai
+        #expect(decide(raw: "ถถถ", english: "555", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "ถถถ", replacement: "555"))
+        #expect(decide(raw: "ถถถถ", english: "5555", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "ถถถถ", replacement: "5555"))
+        #expect(decide(raw: "ถถถถถถ", english: "555555", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "ถถถถถถ", replacement: "555555"))
+        #expect(decide(raw: "(ถถถถ", english: "Z5555", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "(ถถถถ", replacement: "(5555"))
+        #expect(decide(raw: "(ถถถถ)", english: "Z5555X", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "(ถถถถ)", replacement: "(5555)"))
+        #expect(decide(raw: "\"ถถถถ\"", english: "W5555W", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "\"ถถถถ\"", replacement: "\"5555\""))
+        #expect(decide(raw: "ถถถถ)", english: "5555X", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "ถถถถ)", replacement: "5555)"))
+        #expect(decide(raw: "ถถถถ.", english: "5555\"", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "ถถถถ.", replacement: "5555."))
+        #expect(decide(raw: "ถถถถ,", english: "5555}", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "ถถถถ,", replacement: "5555,"))
+        #expect(decide(raw: "ถถถถ?", english: "5555M", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "ถถถถ?", replacement: "5555?"))
+        #expect(decide(raw: "ถถถถ!", english: "5555!", atWordBoundary: true) == .switchAndReplace(target: .thai, original: "ถถถถ!", replacement: "5555!"))
+
+        // Mid-word (before word boundary): never splits prematurely
+        #expect(decide(raw: "ถถถ", english: "555", atWordBoundary: false) == .none)
+        #expect(decide(raw: "ถถถถ", english: "5555", atWordBoundary: false) == .none)
+
+        // Shorter than 3 chars or mixed characters or English mode: untouched
+        #expect(decide(raw: "ถถ", english: "55", atWordBoundary: true) == .none)
+        #expect(decide(raw: "ถถถา", english: "555k", atWordBoundary: true) == .none)
+        #expect(decide(raw: "5555", english: "5555", lang: .english, atWordBoundary: true) == .none)
+
+        // Explicit user-learned "ถถถถ" is respected if manually added to Thai dictionary
+        _ = thFilter.learnWord("ถถถถ")
+        #expect(decide(raw: "ถถถถ", english: "5555", atWordBoundary: true) == .none)
+    }
+
+    @Test("BAN-83: AutoLearnManager persists confirmation counts across restart, clears on promotion/undo, and quarantines corrupt state")
+    func autoLearnManagerPersistenceAndCorruptQuarantine() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tidaltype-autolearn-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let stateURL = tmpDir.appendingPathComponent("auto-learn-state.json")
+        let enDictURL = tmpDir.appendingPathComponent("user.en.txt")
+        let enDict = try UserDictionary(fileURL: enDictURL)
+        let thFilter = TrieFilter(words: ["สวัสดี"])
+        let enFilter = TrieFilter(words: ["hello"])
+
+        // Session 1: confirm "v2ray" and "gpt5" once -> persisted to disk
+        let mgr1 = AutoLearnManager(confirmationThreshold: 2, storageURL: stateURL)
+        #expect(mgr1.stageFromManualConvert(candidate: "v2ray", language: .english, thaiFilter: thFilter, englishFilter: enFilter, englishUserDictionary: enDict))
+        #expect(mgr1.finalizeStagedIfReady(thaiFilter: thFilter, englishFilter: enFilter, englishUserDictionary: enDict) == nil)
+        #expect(mgr1.stageFromManualConvert(candidate: "gpt5", language: .english, thaiFilter: thFilter, englishFilter: enFilter, englishUserDictionary: enDict))
+        #expect(mgr1.finalizeStagedIfReady(thaiFilter: thFilter, englishFilter: enFilter, englishUserDictionary: enDict) == nil)
+        #expect(FileManager.default.fileExists(atPath: stateURL.path))
+
+        // Session 2 (simulated app restart): reloads counts from disk; 2nd confirmation promotes "v2ray"
+        let mgr2 = AutoLearnManager(confirmationThreshold: 2, storageURL: stateURL)
+        #expect(mgr2.confirmationCount(for: "v2ray", language: .english) == 1)
+        #expect(mgr2.confirmationCount(for: "gpt5", language: .english) == 1)
+        #expect(mgr2.stageFromManualConvert(candidate: "v2ray", language: .english, thaiFilter: thFilter, englishFilter: enFilter, englishUserDictionary: enDict))
+        let promoted = mgr2.finalizeStagedIfReady(thaiFilter: thFilter, englishFilter: enFilter, englishUserDictionary: enDict)
+        #expect(promoted?.word == "v2ray")
+        #expect(promoted?.language == .english)
+        #expect(enDict.contains("v2ray"))
+        #expect(mgr2.confirmationCount(for: "v2ray", language: .english) == 0)
+
+        // Undo clears persisted count for "gpt5"
+        mgr2.handleUndo(word: "gpt5", language: .english)
+
+        // Session 3: verifies promoted "v2ray" and undone "gpt5" are both absent from persisted state
+        let mgr3 = AutoLearnManager(confirmationThreshold: 2, storageURL: stateURL)
+        #expect(mgr3.confirmationCount(for: "v2ray", language: .english) == 0)
+        #expect(mgr3.confirmationCount(for: "gpt5", language: .english) == 0)
+
+        // Corrupt JSON file is quarantined to *.corrupt-<epoch> rather than silently dropped
+        try Data("{corrupt json".utf8).write(to: stateURL)
+        let mgr4 = AutoLearnManager(confirmationThreshold: 2, storageURL: stateURL)
+        #expect(mgr4.trackedEntryCount == 0)
+        #expect(!FileManager.default.fileExists(atPath: stateURL.path))
+        let dirItems = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
+        #expect(dirItems.contains { $0.hasPrefix("auto-learn-state.json.corrupt-") })
+
+        // Invalid lexical entries in persisted JSON are filtered out on load (never consume LRU slots)
+        let dirtyJSON = """
+        {
+          "version": 1,
+          "entries": [
+            {"word": "5555", "language": "english", "count": 1},
+            {"word": "ถถถถ", "language": "thai", "count": 1},
+            {"word": "x", "language": "english", "count": 1},
+            {"word": "ipv6", "language": "english", "count": 1}
+          ]
+        }
+        """
+        try Data(dirtyJSON.utf8).write(to: stateURL)
+        let mgr5 = AutoLearnManager(confirmationThreshold: 2, storageURL: stateURL)
+        #expect(mgr5.trackedEntryCount == 1)
+        #expect(mgr5.confirmationCount(for: "ipv6", language: .english) == 1)
+        #expect(mgr5.confirmationCount(for: "5555", language: .english) == 0)
+        #expect(mgr5.confirmationCount(for: "ถถถถ", language: .thai) == 0)
+        mgr5.clearPendingEntry(word: "ipv6", language: .english)
+        #expect(mgr5.trackedEntryCount == 0)
+
+        // Future schema version (> currentSchemaVersion) is preserved untouched — never quarantined or overwritten
+        let futureData = Data("{\"version\": 99, \"entries\": [{\"word\": \"futureword\", \"count\": 1}]}".utf8)
+        try futureData.write(to: stateURL)
+        let mgr6 = AutoLearnManager(confirmationThreshold: 2, storageURL: stateURL)
+        #expect(mgr6.trackedEntryCount == 0)
+        #expect(mgr6.stageFromManualConvert(candidate: "k3sdev", language: .english, thaiFilter: thFilter, englishFilter: enFilter, englishUserDictionary: enDict))
+        #expect(mgr6.finalizeStagedIfReady(thaiFilter: thFilter, englishFilter: enFilter, englishUserDictionary: enDict) == nil)
+        #expect(FileManager.default.fileExists(atPath: stateURL.path))
+        #expect(try Data(contentsOf: stateURL) == futureData)
     }
 }
 

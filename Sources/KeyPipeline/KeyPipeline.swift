@@ -711,8 +711,16 @@ public final class KeyPipelineController: @unchecked Sendable {
                     autoLearnManager.discardStaged(resetCycle: true)
                     return false
                 }
-                let snapThai = (targetLanguage == .thai) ? convertedWord : match.word
-                let snapEnglish = (targetLanguage == .english) ? convertedWord : match.word
+                let isSameLanguage = (targetLanguage == currentLang)
+                let snapThai: String
+                let snapEnglish: String
+                if isSameLanguage {
+                    snapThai = (currentLang == .thai) ? match.word : convertedWord
+                    snapEnglish = (currentLang == .thai) ? convertedWord : match.word
+                } else {
+                    snapThai = (targetLanguage == .thai) ? convertedWord : match.word
+                    snapEnglish = (targetLanguage == .english) ? convertedWord : match.word
+                }
                 buffer.restoreSwitchableWord(
                     SwitchableWordSnapshot(
                         rawText: convertedWord,
@@ -722,7 +730,8 @@ public final class KeyPipelineController: @unchecked Sendable {
                         trailingSpaceCount: match.trailingSpaces.count,
                         wasAutoCorrected: false,
                         autoCorrectedFromText: nil,
-                        precedingScalar: nil
+                        precedingScalar: nil,
+                        isSameLanguageToggle: isSameLanguage
                     )
                 )
                 return true
@@ -749,8 +758,16 @@ public final class KeyPipelineController: @unchecked Sendable {
                 )
                 undoManager.recordCorrection(record)
                 onCorrectionApplied?(record)
-                let snapThai = (targetLanguage == .thai) ? convertedWord : match.word
-                let snapEnglish = (targetLanguage == .english) ? convertedWord : match.word
+                let isSameLanguage = (targetLanguage == currentLang)
+                let snapThai: String
+                let snapEnglish: String
+                if isSameLanguage {
+                    snapThai = (currentLang == .thai) ? match.word : convertedWord
+                    snapEnglish = (currentLang == .thai) ? convertedWord : match.word
+                } else {
+                    snapThai = (targetLanguage == .thai) ? convertedWord : match.word
+                    snapEnglish = (targetLanguage == .english) ? convertedWord : match.word
+                }
                 buffer.restoreSwitchableWord(
                     SwitchableWordSnapshot(
                         rawText: convertedWord,
@@ -760,7 +777,8 @@ public final class KeyPipelineController: @unchecked Sendable {
                         trailingSpaceCount: match.trailingSpaces.count,
                         wasAutoCorrected: false,
                         autoCorrectedFromText: nil,
-                        precedingScalar: nil
+                        precedingScalar: nil,
+                        isSameLanguageToggle: isSameLanguage
                     )
                 )
                 if wasExpectingToggleBack {
@@ -1296,23 +1314,25 @@ public final class KeyPipelineController: @unchecked Sendable {
         case .replaced:
             recordCommittedCorrection()
             onCommitted?()
-            if let inputSourceController {
-                if isCancelled() {
-                    return true
-                }
-                if Thread.isMainThread {
-                    try inputSourceController.selectLanguage(targetLanguage)
+            if targetLanguage != previousLanguage {
+                if let inputSourceController {
+                    if isCancelled() {
+                        return true
+                    }
+                    if Thread.isMainThread {
+                        try inputSourceController.selectLanguage(targetLanguage)
+                    } else {
+                        try inputSourceController.selectLanguageFromWorker(targetLanguage, isCancelled: isCancelled)
+                        _ = inputSourceController.waitForPendingWorkerSwitch(
+                            timeout: .milliseconds(40),
+                            isCancelled: isCancelled
+                        )
+                    }
                 } else {
-                    try inputSourceController.selectLanguageFromWorker(targetLanguage, isCancelled: isCancelled)
-                    _ = inputSourceController.waitForPendingWorkerSwitch(
-                        timeout: .milliseconds(40),
-                        isCancelled: isCancelled
-                    )
+                    stateLock.lock()
+                    _fallbackLanguage = targetLanguage
+                    stateLock.unlock()
                 }
-            } else {
-                stateLock.lock()
-                _fallbackLanguage = targetLanguage
-                stateLock.unlock()
             }
             return true
         case .unchangedFallbackSafe:
@@ -1348,11 +1368,14 @@ public final class KeyPipelineController: @unchecked Sendable {
                 return false
             }
 
+            let needsLanguageSwitch = (targetLanguage != previousLanguage)
+
             // Post synthetic backspaces and Unicode text BEFORE switching TIS so macOS TSM/NSTextView
             // does not drop Backspace #1 during an in-flight cross-process input-source transition,
             // then trigger TIS switch right after text posting so it overlaps with postTextSettleDelay
             // while the replacement barrier stays held until buffered keys replay in order.
             func triggerTargetLanguageSwitch() throws {
+                guard needsLanguageSwitch else { return }
                 if let inputSourceController {
                     if Thread.isMainThread {
                         try inputSourceController.selectLanguage(targetLanguage)
@@ -1383,7 +1406,7 @@ public final class KeyPipelineController: @unchecked Sendable {
                     }
                     throw error
                 }
-                if let inputSourceController, !Thread.isMainThread {
+                if needsLanguageSwitch, let inputSourceController, !Thread.isMainThread {
                     _ = inputSourceController.waitForPendingWorkerSwitch(
                         timeout: .milliseconds(120),
                         isCancelled: isCancelled
@@ -1392,7 +1415,7 @@ public final class KeyPipelineController: @unchecked Sendable {
             } else {
                 do {
                     try triggerTargetLanguageSwitch()
-                    if let inputSourceController, !Thread.isMainThread {
+                    if needsLanguageSwitch, let inputSourceController, !Thread.isMainThread {
                         let switchReady = inputSourceController.waitForPendingWorkerSwitch(
                             timeout: .milliseconds(120),
                             isCancelled: isCancelled

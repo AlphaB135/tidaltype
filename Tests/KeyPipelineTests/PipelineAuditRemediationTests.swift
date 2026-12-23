@@ -435,6 +435,7 @@ struct PipelineAuditRemediationTests {
             selectionConverter: SelectionConverter(
                 axClient: axClient,
                 pasteboard: MockPasteboardAccessor(),
+                secureInputChecker: MockSecureInputChecker(isSecure: false),
                 pollInterval: .zero,
                 pollTimeout: .zero,
                 restoreDelay: .zero
@@ -696,6 +697,206 @@ struct PipelineAuditRemediationTests {
         try tis.selectLanguage(.thai)
         backend.triggerSourceChangeNotification(newCurrent: thai)
         #expect(observed.all() == [.thai, .english])
+    }
+
+    // MARK: - BAN-83: Thai laugh pattern ถ{3,} -> 5{3,} keeping Thai layout
+
+    @Test("BAN-83: Typing ถถถถ + Space replaces with 5555 without switching TIS off Thai, and Shift+Delete / Undo stay on Thai")
+    func thaiLaughReplacesWithoutSwitchingLayoutAndTogglesInPlace() throws {
+        let us = TISInputSourceDescriptor(sourceID: "com.apple.keylayout.US", primaryLanguage: "en")
+        let thai = TISInputSourceDescriptor(sourceID: "com.apple.keylayout.Thai", primaryLanguage: "th")
+        let backend = MockTISSystemBackend(sources: [us, thai], current: thai)
+        let tis = TISInputSourceController(backend: backend)
+        let spyInjector = SpyTextInjector()
+
+        let controller = KeyPipelineController(
+            injector: spyInjector,
+            inputSourceController: tis,
+            perAppRuleStore: PerAppRuleStore(workspaceObserver: MockWorkspaceObserver()),
+            hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
+            trustChecker: StubAccessibilityTrustChecker(trusted: false),
+            secureInputChecker: MockSecureInputChecker(isSecure: false),
+            thaiFilter: TrieFilter(words: ["สวัสดี", "จริง"]),
+            englishFilter: TrieFilter(words: ["hello"]),
+            globalCorrectionMode: .automatic
+        )
+
+        try controller.start()
+        defer { controller.stop() }
+        let baselineSelections = backend.selectedIDs.count
+
+        // KeyCode 23 is ANSI '5' -> 'ถ' on Thai Kedmanee
+        let key5 = RawKeyEvent(kind: .keyDown, keyCode: 23, modifiers: [], timestampNanos: 1)
+        for _ in 0..<4 {
+            let outcome = try controller.processSimulatedKeyEvent(key5)
+            #expect(outcome == .none)
+        }
+        let space = RawKeyEvent(kind: .keyDown, keyCode: KeyClassifier.spaceKeyCode, modifiers: [], timestampNanos: 2)
+        let spaceOutcome = try controller.processSimulatedKeyEvent(space)
+        #expect(
+            spaceOutcome == .replace(
+                targetLanguage: .thai,
+                original: "ถถถถ",
+                replacement: "5555",
+                trailingText: " ",
+                backspaceCount: 5,
+                atWordBoundary: true
+            )
+        )
+        // Must NOT have called TIS selectSource to switch off Thai!
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+        #expect(spyInjector.recordedCalls() == [.replaceWord(backspaceCount: 5, text: "5555 ")])
+
+        // Shift+Delete toggles 5555 back to ถถถถ while staying on Thai
+        let toggleBack = try controller.manualConvert()
+        #expect(toggleBack?.original == "5555")
+        #expect(toggleBack?.converted == "ถถถถ")
+        #expect(toggleBack?.targetLanguage == .thai)
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        // Second Shift+Delete toggles ถถถถ back to 5555 while staying on Thai
+        let toggleForward = try controller.manualConvert()
+        #expect(toggleForward?.original == "ถถถถ")
+        #expect(toggleForward?.converted == "5555")
+        #expect(toggleForward?.targetLanguage == .thai)
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        // Undo reverts 5555 back to ถถถถ without switching off Thai
+        let undone = try controller.undoLastCorrection()
+        #expect(undone?.originalRawText == "ถถถถ")
+        #expect(undone?.replacementText == "5555")
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        // Delimited laugh "(ถถถถ)" + Space converts cleanly to "(5555) " staying on Thai
+        let openParen = RawKeyEvent(kind: .keyDown, keyCode: 6, modifiers: [.shift], timestampNanos: 3)
+        let closeParen = RawKeyEvent(kind: .keyDown, keyCode: 7, modifiers: [.shift], timestampNanos: 4)
+        #expect(try controller.processSimulatedKeyEvent(openParen) == .none)
+        for _ in 0..<4 {
+            #expect(try controller.processSimulatedKeyEvent(key5) == .none)
+        }
+        #expect(try controller.processSimulatedKeyEvent(closeParen) == .none)
+        let parenSpace = try controller.processSimulatedKeyEvent(space)
+        #expect(
+            parenSpace == .replace(
+                targetLanguage: .thai,
+                original: "(ถถถถ)",
+                replacement: "(5555)",
+                trailingText: " ",
+                backspaceCount: 7,
+                atWordBoundary: true
+            )
+        )
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        // Pre-Space Shift+Delete on "(ถถถถ)" converts to "(5555)" (never "Z5555X") and stays on Thai
+        #expect(try controller.processSimulatedKeyEvent(openParen) == .none)
+        for _ in 0..<4 {
+            #expect(try controller.processSimulatedKeyEvent(key5) == .none)
+        }
+        #expect(try controller.processSimulatedKeyEvent(closeParen) == .none)
+        let preSpaceManual = try controller.manualConvert()
+        #expect(preSpaceManual?.original == "(ถถถถ)")
+        #expect(preSpaceManual?.converted == "(5555)")
+        #expect(preSpaceManual?.targetLanguage == .thai)
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+    }
+
+    @Test("BAN-83: Manual mode post-Space and empty-buffer AX Shift+Delete on ถถถถ stay on Thai and toggle cleanly")
+    func thaiLaughManualModeAndAXFallbackStayOnThai() throws {
+        let us = TISInputSourceDescriptor(sourceID: "com.apple.keylayout.US", primaryLanguage: "en")
+        let thai = TISInputSourceDescriptor(sourceID: "com.apple.keylayout.Thai", primaryLanguage: "th")
+        let backend = MockTISSystemBackend(sources: [us, thai], current: thai)
+        let tis = TISInputSourceController(backend: backend)
+        let spyInjector = SpyTextInjector()
+        let axClient = MockWordBeforeCaretAXSelector(fullText: "ถถถถ ")
+
+        let controller = KeyPipelineController(
+            injector: spyInjector,
+            inputSourceController: tis,
+            perAppRuleStore: PerAppRuleStore(workspaceObserver: MockWorkspaceObserver(frontmost: "com.apple.TextEdit")),
+            hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
+            selectionConverter: SelectionConverter(
+                axClient: axClient,
+                pasteboard: MockPasteboardAccessor(),
+                secureInputChecker: MockSecureInputChecker(isSecure: false),
+                pollInterval: .zero,
+                pollTimeout: .zero,
+                restoreDelay: .zero
+            ),
+            trustChecker: StubAccessibilityTrustChecker(trusted: false),
+            secureInputChecker: MockSecureInputChecker(isSecure: false),
+            thaiFilter: TrieFilter(words: ["สวัสดี"]),
+            englishFilter: TrieFilter(words: ["hello"]),
+            globalCorrectionMode: .manual
+        )
+        try controller.start()
+        defer { controller.stop() }
+        let baselineSelections = backend.selectedIDs.count
+
+        // 1. Empty-buffer AX word-before-caret Shift+Delete on "ถถถถ " converts to "5555 " staying on Thai
+        let axConverted = try controller.manualConvert()
+        #expect(axConverted?.original == "ถถถถ")
+        #expect(axConverted?.converted == "5555")
+        #expect(axConverted?.targetLanguage == .thai)
+        #expect(axClient.currentText() == "5555 ")
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        // Second Shift+Delete toggles AX-converted "5555" back to "ถถถถ" staying on Thai
+        let axToggledBack = try controller.manualConvert()
+        #expect(axToggledBack?.original == "5555")
+        #expect(axToggledBack?.converted == "ถถถถ")
+        #expect(axToggledBack?.targetLanguage == .thai)
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        // 2. Manual mode: typing "ถถถถ" + Space does not auto-convert, then post-Space Shift+Delete converts staying Thai
+        let key5 = RawKeyEvent(kind: .keyDown, keyCode: 23, modifiers: [], timestampNanos: 1)
+        for _ in 0..<4 {
+            #expect(try controller.processSimulatedKeyEvent(key5) == .none)
+        }
+        let space = RawKeyEvent(kind: .keyDown, keyCode: KeyClassifier.spaceKeyCode, modifiers: [], timestampNanos: 2)
+        #expect(try controller.processSimulatedKeyEvent(space) == .none)
+
+        let manualPostSpace = try controller.manualConvert()
+        #expect(manualPostSpace?.original == "ถถถถ")
+        #expect(manualPostSpace?.converted == "5555")
+        #expect(manualPostSpace?.targetLanguage == .thai)
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        // And toggling back again stays on Thai
+        let manualToggleBack = try controller.manualConvert()
+        #expect(manualToggleBack?.original == "5555")
+        #expect(manualToggleBack?.converted == "ถถถถ")
+        #expect(manualToggleBack?.targetLanguage == .thai)
+        #expect(backend.selectedIDs.count == baselineSelections)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        // 3. English "5555" -> Shift+Delete (ถถถถ, .thai) -> Shift+Delete (5555, .english) restores English layout
+        try tis.selectLanguage(.english)
+        #expect(tis.cachedOrCurrentLanguage() == .english)
+        for _ in 0..<4 {
+            #expect(try controller.processSimulatedKeyEvent(key5) == .none)
+        }
+        #expect(try controller.processSimulatedKeyEvent(space) == .none)
+        let enToTh = try controller.manualConvert()
+        #expect(enToTh?.original == "5555")
+        #expect(enToTh?.converted == "ถถถถ")
+        #expect(enToTh?.targetLanguage == .thai)
+        #expect(tis.cachedOrCurrentLanguage() == .thai)
+
+        let thBackToEn = try controller.manualConvert()
+        #expect(thBackToEn?.original == "ถถถถ")
+        #expect(thBackToEn?.converted == "5555")
+        #expect(thBackToEn?.targetLanguage == .english)
+        #expect(tis.cachedOrCurrentLanguage() == .english)
     }
 }
 

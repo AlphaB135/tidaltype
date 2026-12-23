@@ -600,4 +600,125 @@ struct AppAuditRemediationTests {
         try await waitUntil { coordinator.currentLanguage == .english }
         #expect(coordinator.currentLanguage == .english)
     }
+
+    @Test("BAN-83: AppCoordinator persists auto-learn confirmation state across restart and promotes alphanumeric word")
+    func autoLearnStatePersistsAcrossAppCoordinatorRestart() throws {
+        let suite = "com.tidaltype.tests.ban83.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tidaltype-ban83-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let paths = AppPaths(
+            appSupportDirectory: root.appendingPathComponent("TidalType", isDirectory: true)
+        )
+        #expect(paths.autoLearnStateURL.lastPathComponent == "auto-learn-state.json")
+
+        let makeCoordinator = { () throws -> AppCoordinator in
+            try AppCoordinator(
+                paths: paths,
+                settingsStore: AppSettingsStore(defaults: defaults),
+                keychainStore: AuditMemoryKeychain(),
+                launchAtLoginController: AuditNoOpLaunch(),
+                permissionChecker: AuditMutablePermissionChecker(),
+                sleepObserver: AuditMockSleepObserver(),
+                notificationController: AuditNoOpNotifications(),
+                inputSourceController: TISInputSourceController(backend: AuditControllableTISBackend()),
+                perAppRuleStore: try PerAppRuleStore(storageURL: paths.perAppRulesURL),
+                hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
+                injector: StubTextInjector(),
+                trustChecker: AuditCountingTrustChecker(),
+                secureInputChecker: AuditUnsecuredChecker(),
+                voiceCoordinator: VoiceTypingCoordinator(),
+                thaiWords: ["สวัสดี"],
+                englishWords: ["hello"],
+                prefixWhitelist: ["pre"],
+                permissionWatchInterval: .milliseconds(25)
+            )
+        }
+
+        // Session 1: 1st confirmation for alphanumeric English word "v2ray" persists to disk without promoting yet
+        let firstCoordinator = try makeCoordinator()
+        defer { firstCoordinator.stop() }
+        let firstManager = firstCoordinator.pipelineController.autoLearnManager
+        let staged1 = firstManager.stageFromManualConvert(
+            candidate: "v2ray",
+            language: .english,
+            thaiFilter: firstCoordinator.pipelineController.wordBuffer.thaiFilter,
+            englishFilter: firstCoordinator.pipelineController.wordBuffer.englishFilter,
+            thaiUserDictionary: firstCoordinator.thaiUserDictionary,
+            englishUserDictionary: firstCoordinator.englishUserDictionary
+        )
+        #expect(staged1 == true)
+        let promoted1 = firstManager.finalizeStagedIfReady(
+            thaiFilter: firstCoordinator.pipelineController.wordBuffer.thaiFilter,
+            englishFilter: firstCoordinator.pipelineController.wordBuffer.englishFilter,
+            thaiUserDictionary: firstCoordinator.thaiUserDictionary,
+            englishUserDictionary: firstCoordinator.englishUserDictionary
+        )
+        #expect(promoted1 == nil)
+        #expect(firstManager.confirmationCount(for: "v2ray", language: .english) == 1)
+        #expect(FileManager.default.fileExists(atPath: paths.autoLearnStateURL.path))
+        #expect(!firstCoordinator.englishUserDictionary.contains("v2ray"))
+
+        // Session 2: fresh AppCoordinator loads persisted count=1 and promotes on 2nd confirmation
+        let secondCoordinator = try makeCoordinator()
+        defer { secondCoordinator.stop() }
+        let secondManager = secondCoordinator.pipelineController.autoLearnManager
+        #expect(secondManager.confirmationCount(for: "v2ray", language: .english) == 1)
+        let staged2 = secondManager.stageFromManualConvert(
+            candidate: "v2ray",
+            language: .english,
+            thaiFilter: secondCoordinator.pipelineController.wordBuffer.thaiFilter,
+            englishFilter: secondCoordinator.pipelineController.wordBuffer.englishFilter,
+            thaiUserDictionary: secondCoordinator.thaiUserDictionary,
+            englishUserDictionary: secondCoordinator.englishUserDictionary
+        )
+        #expect(staged2 == true)
+        let promoted2 = secondManager.finalizeStagedIfReady(
+            thaiFilter: secondCoordinator.pipelineController.wordBuffer.thaiFilter,
+            englishFilter: secondCoordinator.pipelineController.wordBuffer.englishFilter,
+            thaiUserDictionary: secondCoordinator.thaiUserDictionary,
+            englishUserDictionary: secondCoordinator.englishUserDictionary
+        )
+        #expect(promoted2?.word == "v2ray")
+        #expect(promoted2?.language == .english)
+        #expect(secondManager.confirmationCount(for: "v2ray", language: .english) == 0)
+        #expect(secondCoordinator.englishUserDictionary.contains("v2ray"))
+        #expect(secondCoordinator.pipelineController.wordBuffer.englishFilter.containsExactSingleWord("v2ray"))
+
+        // Unlearning removes both user dict entry and persisted auto-learn state cleanly
+        #expect(secondCoordinator.unlearnUserWord("v2ray", language: .english) == true)
+        #expect(!secondCoordinator.englishUserDictionary.contains("v2ray"))
+        #expect(!secondCoordinator.pipelineController.wordBuffer.englishFilter.containsExactSingleWord("v2ray"))
+
+        // Manual learnUserWord prunes pending auto-learn confirmation state from disk as well
+        #expect(secondManager.stageFromManualConvert(
+            candidate: "gpt5",
+            language: .english,
+            thaiFilter: secondCoordinator.pipelineController.wordBuffer.thaiFilter,
+            englishFilter: secondCoordinator.pipelineController.wordBuffer.englishFilter,
+            thaiUserDictionary: secondCoordinator.thaiUserDictionary,
+            englishUserDictionary: secondCoordinator.englishUserDictionary
+        ))
+        #expect(secondManager.finalizeStagedIfReady(
+            thaiFilter: secondCoordinator.pipelineController.wordBuffer.thaiFilter,
+            englishFilter: secondCoordinator.pipelineController.wordBuffer.englishFilter,
+            thaiUserDictionary: secondCoordinator.thaiUserDictionary,
+            englishUserDictionary: secondCoordinator.englishUserDictionary
+        ) == nil)
+        #expect(secondManager.confirmationCount(for: "gpt5", language: .english) == 1)
+        #expect(secondCoordinator.learnUserWord("gpt5", language: .english) == true)
+        #expect(secondManager.confirmationCount(for: "gpt5", language: .english) == 0)
+
+        let thirdCoordinator = try makeCoordinator()
+        defer { thirdCoordinator.stop() }
+        #expect(thirdCoordinator.pipelineController.autoLearnManager.confirmationCount(for: "gpt5", language: .english) == 0)
+    }
 }

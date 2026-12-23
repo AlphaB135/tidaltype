@@ -237,7 +237,10 @@ struct KeyPipelineControllerTests {
             wakeSignal: axWake,
             recoveryCoordinator: ReplacementRecoveryCoordinator(),
             hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
-            secureInputChecker: SystemSecureInputChecker(axClient: axSecure)
+            secureInputChecker: SystemSecureInputChecker(
+                axClient: axSecure,
+                carbonSecureInputProvider: { false }
+            )
         )
         let axAction = axHook.processTapCGEvent(
             type: .keyDown,
@@ -272,7 +275,10 @@ struct KeyPipelineControllerTests {
             wakeSignal: transWake,
             recoveryCoordinator: ReplacementRecoveryCoordinator(),
             hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
-            secureInputChecker: SystemSecureInputChecker(axClient: mutableAX),
+            secureInputChecker: SystemSecureInputChecker(
+                axClient: mutableAX,
+                carbonSecureInputProvider: { false }
+            ),
             secureProbeMicroBudget: .milliseconds(250)
         )
         _ = transHook.processTapCGEvent(type: .keyDown, keyCode: 0, flags: [], isRepeat: false, userData: 0)
@@ -308,7 +314,10 @@ struct KeyPipelineControllerTests {
                 wakeSignal: wake,
                 recoveryCoordinator: ReplacementRecoveryCoordinator(),
                 hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
-                secureInputChecker: SystemSecureInputChecker(axClient: mutableAX),
+                secureInputChecker: SystemSecureInputChecker(
+                axClient: mutableAX,
+                carbonSecureInputProvider: { false }
+            ),
                 secureProbeMicroBudget: .milliseconds(250)
             )
 
@@ -359,7 +368,10 @@ struct KeyPipelineControllerTests {
                 wakeSignal: wake,
                 recoveryCoordinator: ReplacementRecoveryCoordinator(),
                 hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
-                secureInputChecker: SystemSecureInputChecker(axClient: mutableAX),
+                secureInputChecker: SystemSecureInputChecker(
+                axClient: mutableAX,
+                carbonSecureInputProvider: { false }
+            ),
                 secureProbeMicroBudget: .milliseconds(250)
             )
 
@@ -404,7 +416,10 @@ struct KeyPipelineControllerTests {
                 wakeSignal: wake,
                 recoveryCoordinator: recovery,
                 hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
-                secureInputChecker: SystemSecureInputChecker(axClient: mutableAX),
+                secureInputChecker: SystemSecureInputChecker(
+                axClient: mutableAX,
+                carbonSecureInputProvider: { false }
+            ),
                 secureProbeMicroBudget: .milliseconds(250)
             )
 
@@ -436,7 +451,10 @@ struct KeyPipelineControllerTests {
                 wakeSignal: wake,
                 recoveryCoordinator: recovery,
                 hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
-                secureInputChecker: SystemSecureInputChecker(axClient: mutableAX),
+                secureInputChecker: SystemSecureInputChecker(
+                axClient: mutableAX,
+                carbonSecureInputProvider: { false }
+            ),
                 secureProbeMicroBudget: .milliseconds(250)
             )
 
@@ -499,7 +517,10 @@ struct KeyPipelineControllerTests {
                 wakeSignal: wake,
                 recoveryCoordinator: ReplacementRecoveryCoordinator(),
                 hotkeyRegistry: HotkeyRegistry(carbonBackend: nil),
-                secureInputChecker: SystemSecureInputChecker(axClient: axClient),
+                secureInputChecker: SystemSecureInputChecker(
+                    axClient: axClient,
+                    carbonSecureInputProvider: { false }
+                ),
                 secureProbeMicroBudget: .milliseconds(250)
             )
 

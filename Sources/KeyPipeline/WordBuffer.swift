@@ -134,6 +134,7 @@ public struct SwitchableWordSnapshot: Equatable, Sendable {
     public var wasAutoCorrected: Bool
     public var autoCorrectedFromText: String?
     public var precedingScalar: Unicode.Scalar?
+    public var isSameLanguageToggle: Bool
 
     public init(
         rawText: String,
@@ -143,7 +144,8 @@ public struct SwitchableWordSnapshot: Equatable, Sendable {
         trailingSpaceCount: Int = 0,
         wasAutoCorrected: Bool = false,
         autoCorrectedFromText: String? = nil,
-        precedingScalar: Unicode.Scalar? = nil
+        precedingScalar: Unicode.Scalar? = nil,
+        isSameLanguageToggle: Bool = false
     ) {
         self.rawText = rawText
         self.thaiText = thaiText
@@ -153,6 +155,7 @@ public struct SwitchableWordSnapshot: Equatable, Sendable {
         self.wasAutoCorrected = wasAutoCorrected
         self.autoCorrectedFromText = autoCorrectedFromText
         self.precedingScalar = precedingScalar
+        self.isSameLanguageToggle = isSameLanguageToggle
     }
 }
 
@@ -393,17 +396,22 @@ public final class WordBuffer: @unchecked Sendable {
                 && _rawScalars.count == _lockedRunSeededScalarCount
             let midWordOriginal = wasMidWordAutoCorrected ? _lockedRunOriginalRaw : nil
 
+            let laughReplacement = (currentLanguage == .thai && !wasMidWordAutoCorrected)
+                ? CorrectionDecider.thaiLaughNumericReplacement(rawBuffer: raw, englishBuffer: english)
+                : nil
+
             guard correctionMode == .automatic else {
                 resetLocked(precedingScalar: " ", clearSwitchableWord: false)
                 _lastSwitchableWord = SwitchableWordSnapshot(
                     rawText: raw,
-                    thaiText: thai,
-                    englishText: english,
+                    thaiText: laughReplacement != nil ? raw : thai,
+                    englishText: laughReplacement ?? english,
                     currentLanguage: currentLanguage,
                     trailingSpaceCount: 1,
                     wasAutoCorrected: wasMidWordAutoCorrected,
                     autoCorrectedFromText: midWordOriginal,
-                    precedingScalar: wordPrecedingScalar
+                    precedingScalar: wordPrecedingScalar,
+                    isSameLanguageToggle: laughReplacement != nil
                 )
                 return .none
             }
@@ -443,13 +451,14 @@ public final class WordBuffer: @unchecked Sendable {
                 resetLocked(precedingScalar: " ", clearSwitchableWord: false)
                 _lastSwitchableWord = SwitchableWordSnapshot(
                     rawText: raw,
-                    thaiText: thai,
-                    englishText: english,
+                    thaiText: laughReplacement != nil ? raw : thai,
+                    englishText: laughReplacement ?? english,
                     currentLanguage: currentLanguage,
                     trailingSpaceCount: 1,
                     wasAutoCorrected: wasMidWordAutoCorrected,
                     autoCorrectedFromText: midWordOriginal,
-                    precedingScalar: wordPrecedingScalar
+                    precedingScalar: wordPrecedingScalar,
+                    isSameLanguageToggle: laughReplacement != nil
                 )
                 return .none
             case let .switchAndReplace(target, original, replacement):
@@ -473,8 +482,16 @@ public final class WordBuffer: @unchecked Sendable {
                     for: fullOriginal,
                     granularity: deletionGranularity
                 )
-                let snapThai = (target == .thai) ? fullReplacement : fullOriginal
-                let snapEnglish = (target == .english) ? fullReplacement : fullOriginal
+                let isSameLanguage = (target == currentLanguage)
+                let snapThai: String
+                let snapEnglish: String
+                if isSameLanguage {
+                    snapThai = (currentLanguage == .thai) ? fullOriginal : fullReplacement
+                    snapEnglish = (currentLanguage == .thai) ? fullReplacement : fullOriginal
+                } else {
+                    snapThai = (target == .thai) ? fullReplacement : fullOriginal
+                    snapEnglish = (target == .english) ? fullReplacement : fullOriginal
+                }
                 resetLocked(precedingScalar: " ", clearSwitchableWord: false)
                 _lastPreservedPrefix = preservedPrefix
                 _lastSwitchableWord = SwitchableWordSnapshot(
@@ -485,7 +502,8 @@ public final class WordBuffer: @unchecked Sendable {
                     trailingSpaceCount: 1,
                     wasAutoCorrected: true,
                     autoCorrectedFromText: fullOriginal,
-                    precedingScalar: wordPrecedingScalar
+                    precedingScalar: wordPrecedingScalar,
+                    isSameLanguageToggle: isSameLanguage
                 )
                 return .replace(
                     targetLanguage: target,
@@ -636,10 +654,14 @@ public final class WordBuffer: @unchecked Sendable {
             guard var snap = _lastSwitchableWord else {
                 return .none
             }
-            let targetLanguage: Language = (snap.currentLanguage == .english) ? .thai : .english
+            let targetLanguage: Language = snap.isSameLanguageToggle
+                ? snap.currentLanguage
+                : ((snap.currentLanguage == .english) ? .thai : .english)
             let nextWord: String
             if snap.wasAutoCorrected, let originalBeforeAuto = snap.autoCorrectedFromText {
                 nextWord = originalBeforeAuto
+            } else if snap.isSameLanguageToggle {
+                nextWord = (snap.rawText == snap.thaiText) ? snap.englishText : snap.thaiText
             } else {
                 nextWord = (targetLanguage == .thai) ? snap.thaiText : snap.englishText
             }
@@ -708,8 +730,16 @@ public final class WordBuffer: @unchecked Sendable {
                 for: fullOriginal,
                 granularity: deletionGranularity
             )
-            let snapThai = (target == .thai) ? fullReplacement : fullOriginal
-            let snapEnglish = (target == .english) ? fullReplacement : fullOriginal
+            let isSameLanguage = (target == currentLanguage)
+            let snapThai: String
+            let snapEnglish: String
+            if isSameLanguage {
+                snapThai = (currentLanguage == .thai) ? fullOriginal : fullReplacement
+                snapEnglish = (currentLanguage == .thai) ? fullReplacement : fullOriginal
+            } else {
+                snapThai = (target == .thai) ? fullReplacement : fullOriginal
+                snapEnglish = (target == .english) ? fullReplacement : fullOriginal
+            }
             resetLocked(precedingScalar: nil, clearSwitchableWord: false)
             _lastPreservedPrefix = preservedPrefix
             _lastSwitchableWord = SwitchableWordSnapshot(
@@ -720,7 +750,8 @@ public final class WordBuffer: @unchecked Sendable {
                 trailingSpaceCount: 0,
                 wasAutoCorrected: false,
                 autoCorrectedFromText: nil,
-                precedingScalar: wordPrecedingScalar
+                precedingScalar: wordPrecedingScalar,
+                isSameLanguageToggle: isSameLanguage
             )
             return .replace(
                 targetLanguage: target,
